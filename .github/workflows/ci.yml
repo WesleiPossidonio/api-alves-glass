@@ -28,3 +28,105 @@ jobs:
 
       - name: Run unit tests
         run: yarn test
+
+      - name: Feature 006 unit tests and infrastructure-free contract
+        run: |
+          yarn test:schedule:unit
+          yarn test:schedule:contract
+
+      - name: Preserve Feature 005 infrastructure-free suites
+        run: |
+          yarn test:budgets:unit
+          yarn test:budgets:contract
+
+  feature006-integration-gate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: feature006_test
+          POSTGRES_USER: feature006_ci
+          POSTGRES_PASSWORD: feature006_ci_disposable_only
+        ports:
+          - 127.0.0.1:5433:5432
+        options: >-
+          --health-cmd "pg_isready -U feature006_ci -d feature006_test"
+          --health-interval 5s --health-timeout 3s --health-retries 15
+      rabbitmq:
+        image: rabbitmq:4-management
+        env:
+          RABBITMQ_DEFAULT_USER: feature006_ci
+          RABBITMQ_DEFAULT_PASS: feature006_ci_disposable_only
+        ports:
+          - 127.0.0.1:55672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    env:
+      NODE_ENV: test
+      FEATURE006_ISOLATED_TEST_APPROVED: '1'
+      DB_HOST: 127.0.0.1
+      DB_PORT: '5433'
+      DB_DATABASE: feature006_test
+      DB_USERNAME: feature006_ci
+      DB_PASSWORD: feature006_ci_disposable_only
+      RABBITMQ_URL: amqp://feature006_ci:feature006_ci_disposable_only@127.0.0.1:55672
+      RUN_POSTGRES_SCHEDULE_INTEGRATION: '1'
+      RUN_POSTGRES_SCHEDULE_DELIVERY: '1'
+      SCHEDULE_DELIVERY_MODE: local
+      SCHEDULE_GOOGLE_REMOTE_ENABLED: '0'
+      SCHEDULE_GOOGLE_PREPARE_FUTURE: '0'
+      SCHEDULE_GOOGLE_CAMPAIGN_APPROVED: '0'
+      SCHEDULE_GOOGLE_SIMULATION_APPROVED: '0'
+      SCHEDULE_PREVIEW_TTL_SECONDS: '900'
+      SECRET_KAY: feature006_ci_disposable_session_secret
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Verify disposable PostgreSQL target before migrations
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import pg from 'pg'
+          const client = new pg.Client({ host: '127.0.0.1', port: 5433,
+            database: 'feature006_test', user: 'feature006_ci', password: 'feature006_ci_disposable_only' })
+          await client.connect()
+          try {
+            const { rows: [identity] } = await client.query(`SELECT current_database() AS db,
+              current_user AS usr, current_setting('server_version_num')::int AS version`)
+            assert.equal(identity.db, 'feature006_test')
+            assert.equal(identity.usr, 'feature006_ci')
+            assert.ok(identity.version >= 170000 && identity.version < 180000)
+            const { rows: [schema] } = await client.query(`SELECT count(*)::int AS tables FROM pg_tables
+              WHERE schemaname='public'`)
+            assert.equal(schema.tables, 0, 'CI database must start empty')
+            console.log('Disposable PG17 identity and empty schema confirmed')
+          } finally { await client.end() }
+          JS
+
+      - name: Apply complete migration chain to disposable PostgreSQL
+        run: yarn db:migrate
+
+      - name: Feature 006 PostgreSQL contracts and integration
+        run: node scripts/feature006-test-suite.js postgres
+
+      - name: Feature 006 isolated broker integration
+        run: node scripts/feature006-test-suite.js broker
+
+      - name: Feature 006 Google adapter with in-memory fake only
+        env:
+          SCHEDULE_DELIVERY_MODE: google-remote
+          SCHEDULE_GOOGLE_REMOTE_ENABLED: '1'
+          SCHEDULE_GOOGLE_REMOTE_APPROVED: '1'
+        run: node scripts/feature006-test-suite.js google
