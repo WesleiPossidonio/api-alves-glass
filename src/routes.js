@@ -1,3 +1,8 @@
+import { scheduleCalendarController } from './app/controllers/ScheduleCalendarController.js'
+import { scheduleTelegramAccessController } from './app/controllers/ScheduleTelegramAccessController.js'
+import { requestTelegramActivation } from './app/controllers/ScheduleTelegramActivationController.js'
+import { createScheduleMachineAuth } from './app/meddleawares/scheduleMachineAuth.js'
+import { reconcileGoogleRemoteDelete } from './app/controllers/ScheduleGoogleRemoteDeleteReconciliationController.js'
 import { Router } from 'express';
 import BudgetController from './app/controllers/BudgetController.js';
 import ClientController from './app/controllers/ClientController.js';
@@ -22,6 +27,7 @@ import { requireOwner } from './app/meddleawares/ownership.js'
 
 import { createBudgetPdfRouter, createClientBudgetPdfRouter, createBudgetPermissionRouter } from './app/meddleawares/budgetPdfHttp.js';
 import ServiceOrderController from './app/controllers/ServiceOrderController.js';
+import { scheduleController } from './app/controllers/ScheduleController.js'
 
 const routes = new Router();
 const userLoginRateLimit = createAuthRateLimit({ max: 5 })
@@ -41,10 +47,39 @@ routes.get('/stock/qr/:token', QrStockController.publicResolve.bind(QrStockContr
 routes.get('/stock/qr/:token/withdrawal', QrStockController.resolve.bind(QrStockController))
 routes.get('/stock/material-code/:code/withdrawal', QrStockController.manualResolveByCode.bind(QrStockController))
 routes.post('/stock/withdrawals', QrStockController.withdraw.bind(QrStockController))
+// Machine endpoint is deliberately before cookie-session authentication.
+routes.post('/schedule/telegram/machine/activation-requests', createScheduleMachineAuth(), requestTelegramActivation)
 routes.use('/client/budgets', createClientBudgetPdfRouter());
 routes.use('/budgets', createBudgetPdfRouter());
 routes.use('/sectors', createBudgetPermissionRouter());
 routes.use(authMiddlewares);
+routes.get('/schedule/telegram/users/:userId/access', requireAdmin, scheduleTelegramAccessController.get)
+routes.put('/schedule/telegram/users/:userId/access', requireAdmin, scheduleTelegramAccessController.enable)
+routes.delete('/schedule/telegram/users/:userId/access', requireAdmin, scheduleTelegramAccessController.revoke)
+routes.post('/schedule/telegram/users/:userId/invitations', requireAdmin, scheduleTelegramAccessController.resend)
+routes.post('/schedule/google-remote/operations/:operationId/reconcile-delete', requireAdmin, reconcileGoogleRemoteDelete)
+routes.get('/schedule/appointments', requireUser, scheduleController.list)
+routes.post('/schedule/batches/previews', requireUser, scheduleController.previewBatch)
+routes.get('/schedule/batches/:previewId', requireUser, scheduleController.showBatch)
+routes.post('/schedule/batches/:previewId/confirm', requireUser, scheduleController.confirmBatch)
+routes.get('/schedule/availability', requireUser, scheduleController.availability)
+routes.get('/schedule/vehicles', requireUser, scheduleController.vehicles)
+routes.post('/schedule/vehicles', requireAdmin, scheduleController.addVehicle)
+routes.patch('/schedule/vehicles/:id', requireAdmin, scheduleController.patchVehicle)
+routes.patch('/schedule/vehicles/:id/state', requireAdmin, scheduleController.setVehicleState)
+routes.post('/schedule/blocks', requireUser, scheduleController.block)
+routes.get('/schedule/blocks', requireUser, scheduleController.blocks)
+routes.delete('/schedule/blocks/:id', requireAdmin, scheduleController.removeBlock)
+routes.post('/schedule/appointments', requireUser, scheduleController.create)
+routes.get('/schedule/template', requireAdmin, scheduleCalendarController.template)
+routes.get('/schedule/delivery/observability', requireAdmin, scheduleCalendarController.deliveryObservability)
+routes.put('/schedule/template', requireAdmin, scheduleCalendarController.updateTemplate)
+routes.get('/schedule/appointments/:id/sync', requireUser, scheduleCalendarController.sync)
+routes.post('/schedule/appointments/:id/refresh-presentation', requireUser, scheduleCalendarController.refresh)
+routes.get('/schedule/appointments/:id', requireUser, scheduleController.show)
+routes.patch('/schedule/appointments/:id', requireUser, scheduleController.patch)
+routes.post('/schedule/appointments/:id/reschedule', requireUser, scheduleController.reschedule)
+routes.post('/schedule/appointments/:id/cancel', requireUser, scheduleController.cancel)
 routes.get('/check-auth', (request, response) => response.json({ authenticated: true, userId: request.userId, role: request.userRole, actorType: request.actorType }));
 routes.get('/sectors', SectorController.index.bind(SectorController))
 routes.get('/sectors/:sectorId/warehouses', SectorController.warehouses.bind(SectorController))

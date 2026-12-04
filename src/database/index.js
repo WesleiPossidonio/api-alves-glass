@@ -49,6 +49,7 @@ import ServiceOrderQuality from '../app/models/ServiceOrderQuality.js';
 import ServiceOrderCycle from '../app/models/ServiceOrderCycle.js';
 import ServiceOrderProjectionCheckpoint from '../app/models/ServiceOrderProjectionCheckpoint.js';
 import ServiceOrderResponsibility from '../app/models/ServiceOrderResponsibility.js';
+import { scheduleModels, associateScheduleModels } from '../app/models/ScheduleModels.js'
 
 const models = [
   Client,
@@ -98,6 +99,7 @@ const models = [
   ServiceOrderCycle,
   ServiceOrderProjectionCheckpoint,
   ServiceOrderResponsibility,
+  ...scheduleModels,
 
 ]
 
@@ -113,6 +115,7 @@ class Database {
       .map(
         (model) => model.associate && model.associate(this.connection.models)
       )
+    associateScheduleModels(this.connection.models)
     this.models = this.connection.models
   }
 }
