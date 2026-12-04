@@ -72,6 +72,8 @@ jobs:
       DB_USERNAME: feature006_ci
       DB_PASSWORD: feature006_ci_disposable_only
       RABBITMQ_URL: amqp://feature006_ci:feature006_ci_disposable_only@127.0.0.1:55672
+      # CQRS validates this URI when opening RabbitMQ; these tests never connect to MongoDB.
+      MONGODB_URI: mongodb://127.0.0.1:1/feature006_ci_unreachable
       RUN_POSTGRES_SCHEDULE_INTEGRATION: '1'
       RUN_POSTGRES_SCHEDULE_DELIVERY: '1'
       SCHEDULE_DELIVERY_MODE: local
