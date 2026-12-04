@@ -26,6 +26,11 @@ class User extends Model {
           defaultValue: 'user',
         },
         update_number: Sequelize.STRING,
+        phone: {
+          type: Sequelize.STRING(16),
+          validate: { is: /^\+[1-9][0-9]{7,14}$/ },
+        },
+        telegram_access_enabled: { type: Sequelize.BOOLEAN, allowNull: false, defaultValue: false },
         pin_hash: Sequelize.STRING(255),
         pin_lookup: Sequelize.STRING(64),
         pin_revoked_at: Sequelize.DATE,
@@ -38,6 +43,9 @@ class User extends Model {
     )
 
     this.addHook('beforeSave', async (user) => {
+      if (user.changed('phone') && user.telegram_access_enabled && !user.changed('telegram_access_enabled')) {
+        throw new Error('REVOKE_TELEGRAM_ACCESS_BEFORE_PHONE_CHANGE')
+      }
       if (user.password) {
         user.password_hash = await hashPassword(user.password)
       }

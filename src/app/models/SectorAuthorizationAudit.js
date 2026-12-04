@@ -9,7 +9,7 @@ class SectorAuthorizationAudit extends Model {
       sector_id: { type: Sequelize.UUID, allowNull: false },
       action: { type: Sequelize.ENUM('GRANT', 'REVOKE'), allowNull: false },
       reason: { type: Sequelize.STRING(500), allowNull: false },
-      occurred_at: { type: Sequelize.DATE, allowNull: false },
+      occurred_at: { type: Sequelize.DATE, allowNull: false, defaultValue: Sequelize.NOW },
     }, {
       sequelize,
       tableName: 'sector_authorization_audits',

@@ -1,0 +1,30 @@
+# Opt-in development runner ONLY. Do not combine with the default compose project.
+services:
+  schedule-local-worker:
+    profiles: [schedule-local]
+    image: node:22.23.1-bookworm-slim
+    working_dir: /workspace
+    command: ["node", "src/app/services/ScheduleCalendarWorker.js"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+    network_mode: host
+    volumes:
+      - .:/workspace:ro
+      - ./node_modules:/workspace/node_modules
+    environment:
+      NODE_ENV: development
+      SCHEDULE_DELIVERY_MODE: local
+      SCHEDULE_WORKER_HEALTH_FILE: /tmp/feature006-schedule-health
+      DB_HOST: "127.0.0.1"
+      DB_PORT: "5433"
+      DB_DATABASE: feature006_test
+      DB_USERNAME: ${FEATURE006_DB_USERNAME:?Required isolated DB username}
+      DB_PASSWORD: ${FEATURE006_DB_PASSWORD:?Required isolated DB password}
+      RABBITMQ_URL: ${FEATURE006_RABBITMQ_URL:?Required isolated RabbitMQ URL}
+    healthcheck:
+      test: ["CMD", "node", "src/app/services/ScheduleWorkerHealth.js"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
