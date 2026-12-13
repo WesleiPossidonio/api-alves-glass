@@ -5,8 +5,13 @@ import { randomUUID } from 'node:crypto'
 test('batch preview and atomic confirmation through real HTTP and PostgreSQL', {
   skip: process.env.RUN_POSTGRES_SCHEDULE_INTEGRATION !== '1',
 }, async () => {
-  assert.equal(process.env.DB_DATABASE, 'feature006_test')
-  assert.equal(process.env.DB_PORT, '5433')
+  const ephemeral = process.env.T036_EPHEMERAL_POSTGRES_APPROVED === '1' &&
+    process.env.DB_DATABASE === 'feature006_t036_ephemeral' &&
+    process.env.DB_HOST === '127.0.0.1' && process.env.DB_PORT === '55436'
+  const t037 = process.env.T037_EPHEMERAL_POSTGRES_APPROVED === '1' &&
+    process.env.DB_DATABASE === 'feature006_t037_ephemeral' &&
+    process.env.DB_HOST === '127.0.0.1' && process.env.DB_PORT === '55437'
+  assert.ok(ephemeral || t037 || (process.env.DB_DATABASE === 'feature006_test' && process.env.DB_PORT === '5433'))
   assert.equal(process.env.SCHEDULE_PREVIEW_TTL_SECONDS, '900') // test-only policy
   const { default: app } = await import('../../../src/app.js')
   const { default: db } = await import('../../../src/database/index.js')
@@ -22,6 +27,12 @@ test('batch preview and atomic confirmation through real HTTP and PostgreSQL', {
     const worker = await m.User.create({ name: `Batch worker ${suffix}`, email: `worker-${suffix}@example.test`, password, role: 'user' })
     const client = await m.Client.create({ name: `Batch client ${suffix}`, email: `client-${suffix}@example.test`,
       phone: '123', cep: '00000', rua: 'Rua', number_house: '1', bairro: 'Centro', cidade: 'SP', uf: 'SP' })
+    if ((ephemeral || t037) && !await m.CalendarTemplate.findOne({ where: { company_scope: 'CURRENT', active: true } })) {
+      await m.CalendarTemplate.create({ company_scope: 'CURRENT', active: true, version: 1,
+        name: 'T036 local test template', title_format: '{serviceType} — {clientName}',
+        description_format: '{address}\n{participants}\n{vehicle}',
+        color_ids: { VISIT: '1', INSTALLATION: '2', MAINTENANCE: '3' }, updated_by: actor.id })
+    }
     for (const user of [actor, other, worker]) await m.UserSector.create({ user_id: user.id, sector_id: sector.id, granted_by: actor.id })
     server = app.listen(0, '127.0.0.1')
     await new Promise(resolve => server.once('listening', resolve))
@@ -83,7 +94,7 @@ test('batch preview and atomic confirmation through real HTTP and PostgreSQL', {
     assert.equal(changedPreview.status, 409)
     const installation = await request('/schedule/batches/previews', 'POST', { items: [{ ...item(8),
       type: 'INSTALLATION', serviceOrderId: randomUUID() }] }, `${suffix}-installation`)
-    assert.equal(installation.status, 409)
+    assert.equal(installation.status, 400) // an installation may not supply a manual address
     assert.equal(await m.Appointment.count({ where: { creator_user_id: actor.id,
       starts_at: new Date(item(8).startsAt) } }), 0)
     const invalidItem = await request('/schedule/batches/previews', 'POST', { items: [item(8),
@@ -91,6 +102,11 @@ test('batch preview and atomic confirmation through real HTTP and PostgreSQL', {
     assert.equal(invalidItem.status, 422)
     assert.equal(await m.Appointment.count({ where: { creator_user_id: actor.id,
       starts_at: new Date(item(8).startsAt) } }), 0)
+    const unavailableOrder = await request('/schedule/batches/previews', 'POST', { items: [item(8),
+      { ...item(10), serviceOrderId: randomUUID() }] }, `${suffix}-unavailable-order`)
+    assert.equal(unavailableOrder.status, 404)
+    assert.equal(await m.Appointment.count({ where: { creator_user_id: actor.id,
+      starts_at: [new Date(item(8).startsAt), new Date(item(10).startsAt)] } }), 0)
     const outside = await request('/schedule/batches/previews', 'POST', { items: [{ ...item(8),
       startsAt: '2026-01-01T08:00:00-03:00', endsAt: '2026-01-01T09:00:00-03:00' }] }, `${suffix}-outside`)
     assert.equal(outside.status, 422)
@@ -161,6 +177,34 @@ test('batch preview and atomic confirmation through real HTTP and PostgreSQL', {
       } else assert.equal(operation.last_error_code, 'PRESENTATION_INVALID')
     }
     assert.equal(await m.ScheduleOutbox.count({ where: { operation_id: operations.map(row => row.id) } }), 2)
+    // External delivery runs after local commit; a lost receipt for one event must not undo its sibling.
+    if (ephemeral || t037) {
+      const { ScheduleCalendarWorker } = await import('../../../src/app/services/ScheduleCalendarDeliveryService.js')
+      const external = new Map()
+      const adapter = {
+        get: async (calendarId, eventId) => external.get(`${calendarId}:${eventId}`) ?? null,
+        apply: async payload => { external.set(`${payload.calendarId}:${payload.eventId}`, payload) },
+      }
+      const deliverable = operations.filter(row => row.state === 'PENDING')
+      assert.equal(deliverable.length, 2)
+      const [firstOut, secondOut] = await Promise.all(deliverable.map(row =>
+        m.ScheduleOutbox.findOne({ where: { operation_id: row.id } })))
+      const envelope = (operation, out) => ({ provider: 'LOCAL', operationId: operation.id,
+        messageEventId: out.message_event_id })
+      const failedDelivery = new ScheduleCalendarWorker({ adapter,
+        afterEffect: () => { throw new Error('injected-external-timeout') },
+        connections: { getRabbitConnection: () => { throw new Error('BROKER_MUST_NOT_BE_USED') } } })
+      await assert.rejects(failedDelivery.process(envelope(deliverable[0], firstOut)), /injected-external-timeout/)
+      assert.equal(await new ScheduleCalendarWorker({ adapter,
+        connections: { getRabbitConnection: () => { throw new Error('BROKER_MUST_NOT_BE_USED') } } })
+        .process(envelope(deliverable[1], secondOut)), 'SYNCED')
+      assert.equal((await m.CalendarOperation.findByPk(deliverable[0].id)).state, 'PENDING')
+      assert.equal((await m.CalendarOperation.findByPk(deliverable[1].id)).state, 'SYNCED')
+      assert.equal(await m.ScheduleDeliveryReceipt.count({ where: { message_event_id: firstOut.message_event_id } }), 0)
+      assert.equal(await m.ScheduleDeliveryReceipt.count({ where: { message_event_id: secondOut.message_event_id } }), 1)
+      assert.equal(await m.Appointment.count({ where: { id: confirmed.appointmentIds, status: 'CONFIRMED' } }), 2)
+      assert.equal(await m.ScheduleReservation.count({ where: { appointment_id: confirmed.appointmentIds, state: 'ACTIVE' } }), 2)
+    }
     const mixedPreview = await request('/schedule/batches/previews', 'POST',
       { items: [item(7), { ...item(8), participantIds: [] }] }, `${suffix}-presentation-preview`)
     assert.equal(mixedPreview.status, 201, await mixedPreview.clone().text())
@@ -198,9 +242,13 @@ test('batch preview and atomic confirmation through real HTTP and PostgreSQL', {
     }
     assert.equal(await m.Appointment.count({ where: { creator_user_id: actor.id,
       starts_at: [new Date(item(12).startsAt), new Date(item(13).startsAt)] } }), 0)
+    assert.equal(await m.ScheduleReservation.count({ where: { resource_id: worker.id,
+      starts_at: [new Date(item(12).startsAt), new Date(item(13).startsAt)] } }), 0)
     assert.equal((await m.ScheduleBatchPreview.findByPk(rollbackId)).status, 'OPEN')
     assert.equal(await m.ScheduleCommand.count({ where: { actor_user_id: actor.id,
       scope: `batch:confirm:${rollbackId}` } }), 0)
+    assert.equal(await m.ScheduleAudit.count({ where: { actor_user_id: actor.id,
+      action: 'BATCH_CONFIRMED', 'metadata.previewId': rollbackId } }), 0)
     const recovered = await request(`/schedule/batches/${rollbackId}/confirm`, 'POST', {}, `${suffix}-rollback-confirm`)
     assert.equal(recovered.status, 201)
     const concurrentA = await request('/schedule/batches/previews', 'POST', { items: [item(19)] }, `${suffix}-concurrent-a`)
@@ -226,6 +274,145 @@ test('batch preview and atomic confirmation through real HTTP and PostgreSQL', {
     assert.deepEqual(await sameKey[0].json(), await sameKey[1].json())
     assert.equal(await m.ScheduleReservation.count({ where: { resource_id: worker.id,
       starts_at: new Date(item(21).startsAt), state: 'ACTIVE' } }), 1)
+    if (t037) {
+      const { serviceOrderService: os } = await import('../../../src/app/services/ServiceOrderService.js')
+      const admin = await m.User.create({ name: `T037 admin ${suffix}`, email: `t037-admin-${suffix}@example.test`,
+        password, role: 'admin' })
+      for (const operation of ['CREATE', 'MANAGE_RESPONSIBILITY']) {
+        await os.configurePermission({ userId: actor.id, sectorId: sector.id, operation,
+          reason: 'T037 isolated HTTP/PostgreSQL acceptance' }, { id: admin.id, role: 'admin', type: 'user' })
+      }
+      const executionAddress = { cep: '12345-678', rua: 'Obra T037', number_house: '42',
+        bairro: 'Centro', cidade: 'Curitiba', uf: 'PR', complemento: 'Bloco A' }
+      const order = await os.register({ clientId: client.id, sectorId: sector.id,
+        externalNumber: `T037-${suffix}`, dueAt: '2028-12-31T12:00:00Z', executionAddress,
+        products: [{ name: 'Vidro', quantity: 1, measurements: { width: 100, height: 100 } }] },
+      { id: actor.id, role: 'user', type: 'user' })
+      const initialVersion = String((await m.ServiceOrder.findByPk(order.id)).operational_version)
+      const install = hour => ({ ...item(hour), type: 'INSTALLATION', serviceOrderId: order.id,
+        address: undefined, vehicleIds: [vehicle.id] })
+      const mixedItems = [install(6), item(8)]
+      const beforeMixed = await m.Appointment.count({ where: { starts_at: mixedItems.map(row => new Date(row.startsAt)) } })
+      const mixed = await request('/schedule/batches/previews', 'POST', { items: mixedItems }, `${suffix}-t037-preview`)
+      assert.equal(mixed.status, 201, await mixed.clone().text())
+      const mixedBody = await mixed.json()
+      assert.deepEqual(mixedBody.conflicts, [])
+      assert.equal(await m.Appointment.count({ where: { starts_at: mixedItems.map(row => new Date(row.startsAt)) } }), beforeMixed)
+      const mixedKey = `${suffix}-t037-confirm`
+      const mixedResult = await request(`/schedule/batches/${mixedBody.previewId}/confirm`, 'POST', {}, mixedKey)
+      assert.equal(mixedResult.status, 201, await mixedResult.clone().text())
+      const committed = await mixedResult.json()
+      assert.equal(committed.appointmentIds.length, 2)
+      const [installationRow, visitRow] = await Promise.all(committed.appointmentIds.map(id => m.Appointment.findByPk(id)))
+      assert.equal(installationRow.type, 'INSTALLATION')
+      assert.equal(installationRow.service_order_id, order.id)
+      assert.equal(installationRow.client_id, client.id)
+      assert.equal(installationRow.sector_id, sector.id)
+      assert.equal(installationRow.address_source, 'SERVICE_ORDER')
+      assert.deepEqual(installationRow.address_snapshot, executionAddress)
+      assert.equal(visitRow.type, 'VISIT')
+      assert.equal(visitRow.address_source, 'DIRECT')
+      assert.deepEqual(visitRow.address_snapshot, item(8).address)
+      assert.equal(await m.ScheduleReservation.count({ where: { appointment_id: committed.appointmentIds,
+        state: 'ACTIVE' } }), 3) // two participants, one vehicle
+      assert.equal(await m.CalendarOperation.count({ where: { appointment_id: committed.appointmentIds } }), 2)
+      assert.equal((await m.ScheduleBatchPreview.findByPk(mixedBody.previewId)).status, 'CONFIRMED')
+      const unchanged = await m.ServiceOrder.findByPk(order.id)
+      assert.equal(unchanged.functional_status, 'REGISTERED')
+      assert.equal(unchanged.administrative_state, 'ACTIVE')
+      assert.equal(String(unchanged.operational_version), initialVersion)
+      assert.deepEqual(unchanged.execution_address, executionAddress)
+      const replay = await request(`/schedule/batches/${mixedBody.previewId}/confirm`, 'POST', {}, mixedKey)
+      assert.equal(replay.status, 201)
+      assert.deepEqual(await replay.json(), committed)
+      assert.equal(await m.Appointment.count({ where: { id: committed.appointmentIds } }), 2)
+      assert.equal(await m.ScheduleReservation.count({ where: { appointment_id: committed.appointmentIds,
+        state: 'ACTIVE' } }), 3)
+      const changedAddressPreview = await request('/schedule/batches/previews', 'POST',
+        { items: [install(2)] }, `${suffix}-t037-address-preview`)
+      assert.equal(changedAddressPreview.status, 201, await changedAddressPreview.clone().text())
+      const changedAddressId = (await changedAddressPreview.json()).previewId
+      await os.updateExecutionAddress(order.id, { executionAddress: { ...executionAddress, rua: 'Nova obra' },
+        expectedVersion: initialVersion }, { id: actor.id, role: 'user', type: 'user' })
+      assert.deepEqual((await m.Appointment.findByPk(installationRow.id)).address_snapshot, executionAddress)
+      const changedAddressConfirmation = await request(`/schedule/batches/${changedAddressId}/confirm`,
+        'POST', {}, `${suffix}-t037-address-confirm`)
+      assert.equal(changedAddressConfirmation.status, 201, await changedAddressConfirmation.clone().text())
+      const changedAddressAppointment = await m.Appointment.findByPk(
+        (await changedAddressConfirmation.json()).appointmentIds[0])
+      assert.equal(changedAddressAppointment.address_source, 'SERVICE_ORDER')
+      assert.deepEqual(changedAddressAppointment.address_snapshot, { ...executionAddress, rua: 'Nova obra' })
+
+      const wrongClient = await request('/schedule/batches/previews', 'POST', { items: [item(18),
+        { ...install(16), clientId: randomUUID() }] }, `${suffix}-t037-client`)
+      assert.equal(wrongClient.status, 404, await wrongClient.clone().text())
+      const wrongSector = await request('/schedule/batches/previews', 'POST', { items: [item(18),
+        { ...install(16), sectorId: forbiddenSector.id, participantIds: [] }] }, `${suffix}-t037-sector`)
+      assert.equal(wrongSector.status, 403, await wrongSector.clone().text())
+      assert.equal(await m.Appointment.count({ where: { creator_user_id: actor.id,
+        starts_at: new Date(item(16).startsAt) } }), 0)
+
+      // First item can be written before the second fails; the DB transaction must undo both.
+      const rollbackItems = [item(14), install(16)]
+      const rollbackPreview = await request('/schedule/batches/previews', 'POST',
+        { items: rollbackItems }, `${suffix}-t037-rollback-preview`)
+      assert.equal(rollbackPreview.status, 201, await rollbackPreview.clone().text())
+      const rollbackId = (await rollbackPreview.json()).previewId
+      let itemWrites = 0
+      m.ScheduleReservation.addHook('beforeBulkCreate', 't037-second-item', () => {
+        if (++itemWrites === 2) throw new Error('t037-second-item-injected')
+      })
+      const rollbackKey = `${suffix}-t037-rollback-confirm`
+      try {
+        const rejected = await request(`/schedule/batches/${rollbackId}/confirm`, 'POST', {}, rollbackKey)
+        assert.equal(rejected.status, 500, await rejected.clone().text())
+        assert.equal(itemWrites, 2)
+      } finally { m.ScheduleReservation.removeHook('beforeBulkCreate', 't037-second-item') }
+      assert.equal(await m.Appointment.count({ where: { creator_user_id: actor.id,
+        starts_at: rollbackItems.map(row => new Date(row.startsAt)) } }), 0)
+      assert.equal(await m.ScheduleReservation.count({ where: { resource_id: worker.id,
+        starts_at: rollbackItems.map(row => new Date(row.startsAt)), state: 'ACTIVE' } }), 0)
+      assert.equal(await m.ScheduleCommand.count({ where: { actor_user_id: actor.id,
+        scope: `batch:confirm:${rollbackId}` } }), 0)
+      assert.equal((await m.ScheduleBatchPreview.findByPk(rollbackId)).status, 'OPEN')
+      const retried = await request(`/schedule/batches/${rollbackId}/confirm`, 'POST', {}, rollbackKey)
+      assert.equal(retried.status, 201, await retried.clone().text())
+      assert.equal((await retried.json()).appointmentIds.length, 2)
+
+      const invalidOrder = await os.register({ clientId: client.id, sectorId: sector.id,
+        externalNumber: `T037-invalid-${suffix}`, dueAt: '2028-12-31T12:00:00Z', executionAddress,
+        products: [{ name: 'Vidro', quantity: 1, measurements: { width: 100, height: 100 } }] },
+      { id: actor.id, role: 'user', type: 'user' })
+      const invalidItems = [item(4), { ...install(22), serviceOrderId: invalidOrder.id }]
+      const invalidBaseline = await m.Appointment.count({ where: { creator_user_id: actor.id,
+        starts_at: invalidItems.map(row => new Date(row.startsAt)) } })
+      const invalidPreview = await request('/schedule/batches/previews', 'POST',
+        { items: invalidItems }, `${suffix}-t037-invalid-preview`)
+      assert.equal(invalidPreview.status, 201, await invalidPreview.clone().text())
+      const invalidId = (await invalidPreview.json()).previewId
+      await m.ServiceOrder.update({ functional_status: 'COMPLETED' }, { where: { id: invalidOrder.id } })
+      const invalidConfirm = await request(`/schedule/batches/${invalidId}/confirm`, 'POST', {}, `${suffix}-t037-invalid-confirm`)
+      assert.equal(invalidConfirm.status, 409, await invalidConfirm.clone().text())
+      assert.equal(await m.Appointment.count({ where: { creator_user_id: actor.id,
+        starts_at: invalidItems.map(row => new Date(row.startsAt)) } }), invalidBaseline)
+      assert.equal(await m.ScheduleCommand.count({ where: { actor_user_id: actor.id,
+        scope: `batch:confirm:${invalidId}` } }), 0)
+      assert.equal((await m.ScheduleBatchPreview.findByPk(invalidId)).status, 'OPEN')
+
+      const deniedPreview = await request('/schedule/batches/previews', 'POST',
+        { items: [item(5), install(10)] }, `${suffix}-t037-revoke-preview`)
+      assert.equal(deniedPreview.status, 201, await deniedPreview.clone().text())
+      const deniedId = (await deniedPreview.json()).previewId
+      const readGrant = await m.ServiceOrderOperationGrant.findOne({ where: { user_id: actor.id,
+        sector_id: sector.id, operation: 'READ_INTERNAL' } })
+      await os.revokePermission(readGrant.id, { reason: 'T037 revalidation before confirmation' },
+        { id: admin.id, role: 'admin', type: 'user' })
+      const denied = await request(`/schedule/batches/${deniedId}/confirm`, 'POST', {}, `${suffix}-t037-revoked`)
+      assert.equal(denied.status, 404, await denied.clone().text())
+      assert.equal(await m.Appointment.count({ where: { starts_at: [new Date(item(5).startsAt),
+        new Date(item(10).startsAt)] } }), 0)
+      assert.equal((await m.ScheduleBatchPreview.findByPk(deniedId)).status, 'OPEN')
+    }
     const revokedPreview = await request('/schedule/batches/previews', 'POST', { items: [item(18)] }, `${suffix}-revoke`)
     assert.equal(revokedPreview.status, 201)
     const revokedId = (await revokedPreview.json()).previewId

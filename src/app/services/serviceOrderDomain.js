@@ -52,6 +52,17 @@ export class ServiceOrderDomainError extends Error {
   }
 }
 
+export function validateExecutionAddress(value) {
+  const required = ['cep', 'rua', 'number_house', 'bairro', 'cidade', 'uf'];
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some(key => ![...required, 'complemento'].includes(key)) ||
+      required.some(key => typeof value[key] !== 'string' || !value[key].trim() || value[key].length > 255) ||
+      !/^[0-9]{5}-?[0-9]{3}$/.test(value.cep) || !/^[A-Z]{2}$/.test(value.uf) ||
+      (value.complemento !== undefined && (typeof value.complemento !== 'string' || value.complemento.length > 255)))
+    throw new ServiceOrderDomainError('executionAddressInvalid');
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, item.trim()]));
+}
+
 const invalid = (code) => {
   throw new ServiceOrderDomainError(code);
 };

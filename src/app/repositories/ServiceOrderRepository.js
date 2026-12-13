@@ -32,6 +32,8 @@ class ServiceOrderRepository {
         operational_version: '0',
         queue_entered_at: data.queueEnteredAt ?? new Date(),
         production_completed: false,
+        execution_address: data.executionAddress ?? null,
+        execution_address_revision: data.executionAddress ? 1 : 0,
         created_by: data.createdBy,
       },
       { transaction },

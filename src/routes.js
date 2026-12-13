@@ -128,6 +128,8 @@ routes.get(
   requireUser,
   ServiceOrderController.show.bind(ServiceOrderController),
 );
+routes.patch('/service-orders/:id/execution-address', requireUser,
+  ServiceOrderController.updateExecutionAddress.bind(ServiceOrderController));
 routes.get(
   '/sectors/:sectorId/service-orders/queue',
   requireUser,

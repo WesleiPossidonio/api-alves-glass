@@ -31,15 +31,19 @@ export default class ScheduleRepository {
 
   async lockGrants(pairs, transaction) {
     const rows = []
-    for (const { userId, sectorId } of pairs) {
-      const row = await m.UserSector.findOne({ where: { user_id: userId, sector_id: sectorId }, transaction })
+    for (const { userId, sectorId } of [...pairs].sort((a, b) =>
+      `${a.userId}:${a.sectorId}`.localeCompare(`${b.userId}:${b.sectorId}`))) {
+      const row = await m.UserSector.findOne({ where: { user_id: userId, sector_id: sectorId },
+        transaction, lock: transaction.LOCK.SHARE })
       if (row) rows.push(plain(row))
     }
     return rows
   }
 
   async lockResources(resources, transaction) {
-    for (const { kind, id } of resources) {
+    for (const { kind, id } of [...new Map(resources.map(resource =>
+      [`${resource.kind}:${resource.id}`, resource])).values()].sort((a, b) =>
+      `${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`))) {
       await db.query(`INSERT INTO schedule_resource_guards (resource_kind,resource_id,user_id,vehicle_id)
         VALUES (:kind,:id,:userId,:vehicleId) ON CONFLICT DO NOTHING`, {
         replacements: { kind, id, userId: kind === 'USER' ? id : null, vehicleId: kind === 'VEHICLE' ? id : null }, transaction,
@@ -124,7 +128,7 @@ export default class ScheduleRepository {
     const row = await m.Appointment.create({ id: data.id, sector_id: data.sectorId, client_id: data.clientId,
       service_order_id: data.serviceOrderId ?? null, type: data.type, status: 'CONFIRMED',
       starts_at: data.startsAt, ends_at: data.endsAt, address_snapshot: data.address,
-      address_source: 'DIRECT', creator_user_id: actorId, version: 1 }, { transaction })
+      address_source: data.addressSource ?? 'DIRECT', creator_user_id: actorId, version: 1 }, { transaction })
     await this.assign(row.id, data, transaction)
     await this.audit(row.id, actorId, 'CREATED', transaction)
     return row

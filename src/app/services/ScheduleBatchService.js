@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import Database from '../../database/index.js'
 import { captureCalendarOperation } from './ScheduleCalendarOperationService.js'
 import { parseScheduleInterval, overlapsScheduleInterval } from './scheduleValidation.js'
+import { resolveInstallationAddress } from './InstallationAddressAdapter.js'
 import { scheduleRepository as repo, scheduleAuthorization as authorization, scheduleCommand,
   scheduleFail as fail, validScheduleId, validateCreate, resourceList, verifyOrder, verifyResources } from './AppointmentService.js'
 
@@ -59,8 +60,9 @@ async function authorizeItems(items, actorId, transaction) {
     participantIds: item.participantIds }, transaction)
 }
 
-async function validateRelations(items, transaction) {
+async function validateRelations(items, transaction, actorId) {
   for (const item of items) {
+    if (item.type === 'INSTALLATION') await resolveInstallationAddress(item, actorId, transaction)
     await verifyOrder(item, transaction)
     if (!await Database.models.Sector.findByPk(item.sectorId, { transaction }) ||
       !await Database.models.Client.findByPk(item.clientId, { transaction })) fail('invalidInput', 400)
@@ -130,7 +132,7 @@ export const scheduleBatchService = {
     return scheduleCommand(actorId, 'batch:preview', key, payload, async transaction => {
       inputs(payload, new Date())
       await authorizeItems(items, actorId, transaction)
-      await validateRelations(items, transaction)
+      await validateRelations(items, transaction, actorId)
       const conflicts = await conflictsFor(items, transaction)
       const row = await repo.addPreview({ actor_user_id: actorId, payload: payload.items,
         payload_hash: hash, expires_at: new Date(Date.now() + ttl), status: 'OPEN', version: 1 }, transaction)
@@ -170,19 +172,20 @@ export const scheduleBatchService = {
         if (preview.status !== 'OPEN') fail('previewExpired', 409)
         // Revalidate live users/grants, OS and client after acquiring the preview lock.
         await authorizeItems(items, actorId, transaction)
-        await validateRelations(items, transaction)
+        await validateRelations(items, transaction, actorId)
         if (items.some(item => item.startsAt <= new Date())) fail('previewExpired', 409)
         if (batchInternalConflicts(items).length) fail('resourceConflict', 409)
         const allResources = [...new Map(items.flatMap(resources).map(r => [`${r.kind}:${r.id}`, r])).values()]
           .sort((a, b) => `${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`))
         await repo.lockResources(allResources, transaction)
-        await validateRelations(items, transaction)
+        await validateRelations(items, transaction, actorId)
         for (const item of items) await verifyResources(item, transaction)
         if ((await conflictsFor(items, transaction)).length) fail('resourceConflict', 409)
         const operationId = randomUUID()
         const appointmentIds = []
         for (const item of items) {
-          const row = await repo.create({ ...item, id: randomUUID() }, actorId, transaction)
+          const ready = item.type === 'INSTALLATION' ? await resolveInstallationAddress(item, actorId, transaction) : item
+          const row = await repo.create({ ...ready, id: randomUUID() }, actorId, transaction)
           await captureCalendarOperation(row, actorId, 'CREATE', transaction)
           appointmentIds.push(row.id)
         }

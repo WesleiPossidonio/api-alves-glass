@@ -5,6 +5,7 @@ import ScheduleRepository from '../repositories/ScheduleRepository.js'
 import Database from '../../database/index.js'
 import { captureCalendarOperation } from './ScheduleCalendarOperationService.js'
 import { auditRejectedAvailability } from './ScheduleAvailabilityService.js'
+import { resolveInstallationAddress } from './InstallationAddressAdapter.js'
 
 export const scheduleRepository = new ScheduleRepository()
 const repo = scheduleRepository
@@ -56,9 +57,9 @@ export function validateCreate(input) {
   if (!validId(input.sectorId) || !validId(input.clientId) ||
     (input.serviceOrderId != null && !validId(input.serviceOrderId))) fail('invalidInput', 400)
   validateScheduleType(input.type)
-  if (input.type === 'INSTALLATION') fail('installationAddressUnavailable', 409)
-  if (!input.address || typeof input.address !== 'object' || Array.isArray(input.address) ||
-    !Object.keys(input.address).length || !Object.values(input.address).some(value => typeof value === 'string' && value.trim())) fail('invalidAddress', 422)
+  if (input.type === 'INSTALLATION' && (!input.serviceOrderId || input.address !== undefined)) fail('invalidInput', 400)
+  if (input.type !== 'INSTALLATION' && (!input.address || typeof input.address !== 'object' || Array.isArray(input.address) ||
+    !Object.keys(input.address).length || !Object.values(input.address).some(value => typeof value === 'string' && value.trim()))) fail('invalidAddress', 422)
   validateResources(input)
   return { ...input, ...parseScheduleInterval(input.startsAt, input.endsAt) }
 }
@@ -122,11 +123,12 @@ export const appointmentService = {
     const data = validateCreate(input)
     return command(actorId, 'appointment:create', key, input, async transaction => {
       await authorization.authorizeMutation({ actorId, sectorId: data.sectorId, participantIds: data.participantIds }, transaction)
-      await verifyOrder(data, transaction)
+      const ready = data.type === 'INSTALLATION' ? await resolveInstallationAddress(data, actorId, transaction) : data
+      await verifyOrder(ready, transaction)
       if (!await Database.models.Sector.findByPk(data.sectorId, { transaction }) ||
         !await Database.models.Client.findByPk(data.clientId, { transaction })) fail('invalidInput', 400)
-      await reserve(data, transaction)
-      const row = await repo.create({ ...data, id: randomUUID() }, actorId, transaction)
+      await reserve(ready, transaction)
+      const row = await repo.create({ ...ready, id: randomUUID() }, actorId, transaction)
       await captureCalendarOperation(row, actorId, 'CREATE', transaction)
       return { status: 201, body: { appointment: await repo.detail(row, transaction) } }
     }, transaction => authorization.authorizeMutation({ actorId, sectorId: data.sectorId, participantIds: data.participantIds }, transaction))
@@ -295,7 +297,8 @@ export const appointmentService = {
       const row = await existing(id, actorId, transaction, true)
       checkVersion(row, version)
       const previous = await repo.detail(row, transaction)
-      if (row.type === 'INSTALLATION' && action === 'patch') fail('installationAddressUnavailable', 409)
+      if (row.type === 'INSTALLATION' && action === 'patch' && (Object.hasOwn(input, 'address') || Object.hasOwn(input, 'clientId')))
+        fail('invalidInput', 400)
       const changes = action === 'reschedule' ? parseScheduleInterval(input.startsAt, input.endsAt) : {}
       const data = { ...previous, ...(input ?? {}), ...changes }
       if (action === 'patch') {
@@ -307,6 +310,11 @@ export const appointmentService = {
       await authorization.authorizeMutation({ actorId, sectorId: row.sector_id,
         participantIds: action === 'cancel' ? [] : data.participantIds }, transaction)
       if (action !== 'cancel') {
+        if (row.type === 'INSTALLATION') {
+          // Keep the historical snapshot on reschedule/resource edits; OS authorization/state is rechecked.
+          await resolveInstallationAddress({ ...data, serviceOrderId: row.service_order_id,
+            clientId: row.client_id, sectorId: row.sector_id }, actorId, transaction)
+        }
         await verifyOrder({ ...data, sectorId: row.sector_id }, transaction)
         if (input?.clientId && !await Database.models.Client.findByPk(input.clientId, { transaction })) fail('invalidInput', 400)
         if (action === 'patch') {
