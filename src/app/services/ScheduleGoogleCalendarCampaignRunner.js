@@ -48,11 +48,14 @@ export async function runGoogleCalendarCampaign({ env = process.env, sectorId, o
       const broker = await connections.getRabbitConnection()
       const closed = new Promise(resolve => broker.once('close', resolve))
       await worker.start()
+      const consumerClosed = new Promise(resolve => worker.channel.once('close', resolve))
       logger.info?.(JSON.stringify({ event: 'schedule.google.calendar.campaign.ready', sectorId }))
       while (!signal?.aborted) {
         publishing = publisher.publishBatch()
-        if (await Promise.race([publishing.then(() => 'ok'), closed.then(() => 'closed')]) === 'closed') break
-        if (await Promise.race([sleep(intervalMs, signal).then(() => 'tick'), closed.then(() => 'closed')]) === 'closed') break
+        if (await Promise.race([publishing.then(() => 'ok'), closed.then(() => 'closed'),
+          consumerClosed.then(() => 'closed')]) === 'closed') break
+        if (await Promise.race([sleep(intervalMs, signal).then(() => 'tick'), closed.then(() => 'closed'),
+          consumerClosed.then(() => 'closed')]) === 'closed') break
       }
     } catch {
       logger.warn?.(JSON.stringify({ event: 'schedule.google.calendar.campaign.reconnect', code: 'BROKER_OR_DB_UNAVAILABLE' }))

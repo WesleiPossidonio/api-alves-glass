@@ -1,11 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { resetAuthRateLimit } from '../../../src/app/meddleawares/authRateLimit.js'
 
 test('template CAS/admin, sync visibility and authorized immutable presentation refresh over HTTP', {
   skip: process.env.RUN_POSTGRES_SCHEDULE_DELIVERY !== '1',
 }, async () => {
-  assert.equal(process.env.DB_DATABASE, 'feature006_test')
+  const ephemeral = process.env.T039_EPHEMERAL_POSTGRES_APPROVED === '1' &&
+    process.env.DB_HOST === '127.0.0.1' && process.env.DB_PORT === '55439' &&
+    process.env.DB_DATABASE === 'feature006_t039_ephemeral'
+  assert.ok(ephemeral || process.env.DB_DATABASE === 'feature006_test')
+  resetAuthRateLimit()
   const { default: app } = await import('../../../src/app.js')
   const { default: db } = await import('../../../src/database/index.js')
   const m = db.models
@@ -38,18 +43,31 @@ test('template CAS/admin, sync visibility and authorized immutable presentation 
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
     }
     assert.equal((await req('member', '/schedule/template')).status, 403)
+    assert.equal((await req('outsider', '/schedule/template')).status, 403)
     const template = { name: 'Agenda', titleFormat: '{serviceType} {clientName}',
       descriptionFormat: '{address}\n{participants}', colors: { VISIT: '1', INSTALLATION: '2', MAINTENANCE: '3' } }
     const old = await req('admin', '/schedule/template')
     assert.equal(old.status, 200)
     const etag = old.headers.get('etag') ?? '"schedule-template-new-0"'
+    assert.equal((await req('member', '/schedule/template', 'PUT', template,
+      { 'Idempotency-Key': `${suffix}-member`, 'If-Match': etag })).status, 403)
+    assert.equal((await req('admin', '/schedule/template', 'PUT', template,
+      { 'Idempotency-Key': `${suffix}-origin`, 'If-Match': etag, origin: 'https://untrusted.example' })).status, 403)
+    assert.equal((await req('admin', '/schedule/template', 'PUT', template,
+      { 'Idempotency-Key': `${suffix}-csrf`, 'If-Match': etag, 'x-csrf-token': 'invalid' })).status, 403)
     assert.equal((await req('admin', '/schedule/template', 'PUT', template, { 'Idempotency-Key': suffix })).status, 428)
+    assert.equal((await req('admin', '/schedule/template', 'PUT', template, { 'If-Match': etag })).status, 428)
     const put = await req('admin', '/schedule/template', 'PUT', template, { 'Idempotency-Key': suffix, 'If-Match': etag })
     assert.equal(put.status, 200, await put.clone().text())
     assert.equal((await req('admin', '/schedule/template', 'PUT', template,
       { 'Idempotency-Key': suffix, 'If-Match': etag })).status, 200)
     assert.equal((await req('admin', '/schedule/template', 'PUT', template,
       { 'Idempotency-Key': `${suffix}-stale`, 'If-Match': etag })).status, 412)
+    assert.equal(await m.CalendarTemplate.count({ where: { company_scope: 'CURRENT', active: true } }), 1)
+    const current = await req('admin', '/schedule/template')
+    assert.equal(current.status, 200)
+    assert.equal(current.headers.get('etag'), put.headers.get('etag'))
+    assert.equal((await current.json()).version, (await put.clone().json()).version)
     const payload = { sectorId: sector.id, clientId: client.id, type: 'VISIT', address: { street: 'Rua' },
       startsAt: '2026-12-10T10:00:00-03:00', endsAt: '2026-12-10T11:00:00-03:00',
       participantIds: [member.id], vehicleIds: [] }
@@ -57,13 +75,37 @@ test('template CAS/admin, sync visibility and authorized immutable presentation 
     assert.equal(created.status, 201, await created.clone().text())
     const { appointment } = await created.json()
     const original = await m.CalendarOperation.findOne({ where: { appointment_id: appointment.id } })
+    const operationsBeforeTemplateEdit = await m.CalendarOperation.count()
+    const outboxBeforeTemplateEdit = await m.ScheduleOutbox.count()
     const updatedTemplate = { ...template, titleFormat: 'UPDATED {serviceType} {clientName}' }
     const edited = await req('admin', '/schedule/template', 'PUT', updatedTemplate,
       { 'Idempotency-Key': `${suffix}-edit`, 'If-Match': put.headers.get('etag') })
     assert.equal(edited.status, 200, await edited.clone().text())
+    assert.equal(await m.CalendarTemplate.count({ where: { company_scope: 'CURRENT', active: true } }), 1)
+    assert.equal(await m.CalendarOperation.count(), operationsBeforeTemplateEdit)
+    assert.equal(await m.ScheduleOutbox.count(), outboxBeforeTemplateEdit)
+    assert.equal((await m.CalendarOperation.findByPk(original.id)).state, original.state)
     assert.equal((await m.CalendarOperation.findByPk(original.id)).rendered_payload.title, original.rendered_payload.title)
+    const listQuery = new URLSearchParams({ sectorId: sector.id, from: '2026-12-10T00:00:00-03:00',
+      to: '2026-12-11T00:00:00-03:00' })
+    assert.equal((await req('outsider', `/schedule/appointments?${listQuery}`)).status, 404)
+    const listed = await req('member', `/schedule/appointments?${listQuery}`)
+    assert.equal(listed.status, 200)
+    assert.equal((await listed.json()).items.some(row => row.id === appointment.id), true)
     assert.equal((await req('outsider', `/schedule/appointments/${appointment.id}/sync`)).status, 404)
-    assert.equal((await req('member', `/schedule/appointments/${appointment.id}/sync`)).status, 200)
+    const visibleSync = await req('member', `/schedule/appointments/${appointment.id}/sync`)
+    assert.equal(visibleSync.status, 200)
+    const syncBody = await visibleSync.json()
+    assert.deepEqual(Object.keys(syncBody).sort(), ['operations', 'repairNeeded', 'state'])
+    assert.deepEqual(syncBody.operations.map(op => Object.keys(op).sort()),
+      [['attempts', 'errorCode', 'id', 'state']])
+    assert.equal(JSON.stringify(syncBody).includes(client.name), false)
+    assert.equal(JSON.stringify(syncBody).includes(password), false)
+    assert.equal(JSON.stringify(syncBody).includes('Rua'), false)
+    await m.UserSector.destroy({ where: { user_id: member.id, sector_id: sector.id } })
+    assert.equal((await req('member', `/schedule/appointments?${listQuery}`)).status, 404)
+    assert.equal((await req('member', `/schedule/appointments/${appointment.id}/sync`)).status, 404)
+    await m.UserSector.create({ user_id: member.id, sector_id: sector.id, granted_by: admin.id })
     assert.equal((await req('outsider', `/schedule/appointments/${appointment.id}/refresh-presentation`, 'POST', {},
       { 'Idempotency-Key': `${suffix}-outsider`, 'If-Match': created.headers.get('etag') })).status, 403)
     assert.equal((await req('member', `/schedule/appointments/${appointment.id}/refresh-presentation`, 'POST', {},
@@ -131,7 +173,7 @@ test('template CAS/admin, sync visibility and authorized immutable presentation 
     assert.equal((await m.CalendarLink.findByPk(invalidId)).sync_state, 'ERROR')
     assert.equal(await m.ScheduleDeliveryReceipt.count({ where: { operation_id: broken.id } }), 0)
     const { ScheduleCalendarWorker } = await import('../../../src/app/services/ScheduleCalendarDeliveryService.js')
-    const noExternal = new ScheduleCalendarWorker({ testOperationId: broken.id,
+    const noExternal = new ScheduleCalendarWorker({ ...(ephemeral ? {} : { testOperationId: broken.id }),
       connections: { getRabbitConnection: () => { throw new Error('not allowed') } },
       adapter: { get: () => { throw new Error('invalid delivery attempted') },
         apply: () => { throw new Error('invalid delivery attempted') } } })
@@ -165,9 +207,35 @@ test('template CAS/admin, sync visibility and authorized immutable presentation 
     assert.equal((await m.ScheduleOutbox.findOne({ where: { operation_id: missingOp.id } })).status, 'REPAIR_NEEDED')
     assert.equal((await m.CalendarLink.findByPk(missingId)).sync_state, 'ERROR')
     assert.equal(await m.ScheduleReservation.count({ where: { appointment_id: missingId, state: 'ACTIVE' } }), 1)
+    const originalMissing = (await m.Appointment.findByPk(missingId)).get({ plain: true })
+    const missingReservation = await m.ScheduleReservation.findOne({ where: { appointment_id: missingId } })
+    const recovered = await req('member', `/schedule/appointments/${missingId}/refresh-presentation`, 'POST', {},
+      { 'Idempotency-Key': `${suffix}-recover-missing`, 'If-Match': missingTemplate.headers.get('etag') })
+    assert.equal(recovered.status, 200, await recovered.clone().text())
+    assert.equal((await recovered.json()).appointment.version, 2)
+    const recoveredOp = await m.CalendarOperation.findOne({ where: { appointment_id: missingId, appointment_version: 2 } })
+    assert.equal(recoveredOp.state, 'PENDING')
+    assert.equal(recoveredOp.rendered_payload.eventId, missingOp.rendered_payload.eventId)
+    assert.equal(recoveredOp.rendered_payload.calendarId, missingOp.rendered_payload.calendarId)
+    assert.equal(recoveredOp.rendered_payload.description.includes(member.name), true)
+    assert.equal((await m.CalendarLink.findByPk(missingId)).sync_state, 'PENDING')
+    assert.equal((await m.CalendarOperation.findByPk(missingOp.id)).state, 'REPAIR_NEEDED')
+    assert.equal((await m.ScheduleOutbox.findOne({ where: { operation_id: missingOp.id } })).status, 'REPAIR_NEEDED')
+    assert.equal(await m.ScheduleOutbox.count({ where: { operation_id: [missingOp.id, recoveredOp.id] } }), 2)
+    const afterRecovery = (await m.Appointment.findByPk(missingId)).get({ plain: true })
+    for (const field of ['starts_at', 'ends_at', 'address_snapshot', 'client_id', 'sector_id', 'creator_user_id']) {
+      assert.deepEqual(afterRecovery[field], originalMissing[field], field)
+    }
+    assert.equal((await m.ScheduleReservation.findByPk(missingReservation.id)).resource_id, missingReservation.resource_id)
+    assert.equal(await m.ScheduleReservation.count({ where: { appointment_id: missingId, state: 'ACTIVE' } }), 1)
+    assert.equal((await req('member', `/schedule/appointments/${missingId}/refresh-presentation`, 'POST', {},
+      { 'Idempotency-Key': `${suffix}-recover-missing`, 'If-Match': missingTemplate.headers.get('etag') })).status, 200)
+    assert.equal((await req('member', `/schedule/appointments/${missingId}/refresh-presentation`, 'POST', {},
+      { 'Idempotency-Key': `${suffix}-recover-stale`, 'If-Match': missingTemplate.headers.get('etag') })).status, 412)
+    assert.equal(await m.CalendarOperation.count({ where: { appointment_id: missingId } }), 2)
     const localAdapter = { get: async () => null,
       apply: () => { throw new Error('stale delivery must not apply') } }
-    const oldWorker = new ScheduleCalendarWorker({ testOperationId: original.id,
+    const oldWorker = new ScheduleCalendarWorker({ ...(ephemeral ? {} : { testOperationId: original.id }),
       connections: { getRabbitConnection: () => { throw new Error('broker not used') } }, adapter: localAdapter })
     const oldOut = await m.ScheduleOutbox.findOne({ where: { operation_id: original.id } })
     assert.equal(await oldWorker.process({ operationId: original.id, messageEventId: oldOut.message_event_id }), 'OBSOLETE')

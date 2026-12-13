@@ -23,13 +23,17 @@ const validCampaignOperations = ids => Array.isArray(ids) && ids.length > 0 && i
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))
 
 export function remoteTestConfig(env = process.env) {
+  const disposable = env.SCHEDULE_REMOTE_EPHEMERAL_APPROVED === '1' &&
+    env.DB_DATABASE === 'feature006_t044_t046_ephemeral' && env.DB_PORT === '55444'
   if (env.NODE_ENV !== 'test' || env.SCHEDULE_DELIVERY_MODE !== 'google-remote' ||
     env.SCHEDULE_GOOGLE_REMOTE_ENABLED !== '1' || env.SCHEDULE_GOOGLE_REMOTE_APPROVED !== '1' ||
-    env.SCHEDULE_GOOGLE_SIMULATION_APPROVED === '1' || env.DB_DATABASE !== 'feature006_test' ||
-    env.DB_HOST !== '127.0.0.1' || env.DB_PORT !== '5433' ||
+    env.SCHEDULE_GOOGLE_SIMULATION_APPROVED === '1' ||
+    !(disposable || env.DB_DATABASE === 'feature006_test' && env.DB_PORT === '5433') ||
+    env.DB_HOST !== '127.0.0.1' ||
     !env.RABBITMQ_URL) throw new Error('GOOGLE_REMOTE_TEST_GATE_CLOSED')
   const url = new URL(env.RABBITMQ_URL)
-  if (url.protocol !== 'amqp:' || url.hostname !== '127.0.0.1' || url.port !== '55672')
+  if (url.protocol !== 'amqp:' || url.hostname !== '127.0.0.1' ||
+    url.port !== (disposable ? '55673' : '55672'))
     throw new Error('GOOGLE_REMOTE_TEST_BROKER_REQUIRED')
   if (!env.SCHEDULE_GOOGLE_ALLOWED_CALENDARS?.split(',').every(id => id.trim() &&
     !id.trim().startsWith('local:') && !/[\s/]/.test(id.trim())))
@@ -178,6 +182,7 @@ export class ScheduleGoogleRemoteWorker {
     if (this.channel && this.consumerTag) await this.channel.cancel(this.consumerTag).catch(() => {})
     await Promise.allSettled([...this.inFlight])
     await this.channel?.close().catch(() => {})
+    this.channel = null; this.consumerTag = null
   }
   async process(envelope, attemptId = randomUUID()) {
     if (envelope?.provider !== 'GOOGLE' || envelope.deliveryMode !== 'GOOGLE_REMOTE')
@@ -347,13 +352,16 @@ export class ScheduleGoogleRemoteWorker {
     try {
       envelope = JSON.parse(message.content.toString())
       const outcome = await this.process(envelope)
+      // An uncertain attempt is already durable with SQL backoff. ACK this broker
+      // copy; the existing publisher reclaims PENDING when available_at is due.
+      // BUSY has no receipt, so PUBLISHED is reclaimed after its grace period.
       await this.afterReceipt?.()
       channel.ack(message)
       return outcome
     } catch {
-      // No receipt implies re-delivery, never acknowledge unknown DB outcome.
-      if (channel.connection?.stream?.destroyed || !channel.connection) return 'RETRY'
-      try { channel.nack(message, false, true) } catch { /* broker re-delivers on disconnect */ }
+      // An unknown DB outcome must not ACK. Closing the channel requeues the
+      // message on reconnect instead of a tight nack(requeue=true) loop.
+      try { await channel.close() } catch { /* broker re-delivers on disconnect */ }
       return 'RETRY'
     }
   }
