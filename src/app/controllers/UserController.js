@@ -2,6 +2,7 @@ import { v4 } from 'uuid'
 import validator from 'validator'
 import UserService from '../services/UserService.js'
 import * as Yup from 'yup'
+import { normalizePhone } from '../services/ScheduleTelegramInviteService.js'
 
 
 // Função de sanitização reutilizável
@@ -21,6 +22,7 @@ class UserController {
       email: Yup.string().email().required(),
       password: Yup.string().required().min(6),
       role: Yup.string().oneOf(['admin', 'user']).optional(),
+      phone: Yup.string().optional(),
     })
 
     const sanitizedBody = sanitizeInput(request.body)
@@ -32,6 +34,9 @@ class UserController {
     }
 
     const { name, email, password } = sanitizedBody
+    let phone
+    try { if (sanitizedBody.phone !== undefined) phone = normalizePhone(sanitizedBody.phone) }
+    catch { return response.status(400).json({ error: 'invalidPhone' }) }
     const role = request.userRole === 'admin' && sanitizedBody.role === 'admin' ? 'admin' : 'user'
     
     const userData = {
@@ -39,6 +44,7 @@ class UserController {
       email,
       password,
       role,
+      phone,
     }
       
     try {
@@ -65,6 +71,7 @@ class UserController {
       password: Yup.string().optional().min(6),
       name: Yup.string().optional(),
       email: Yup.string().email().optional(),
+      phone: Yup.string().optional(),
     })
 
     const sanitizedBody = sanitizeInput(request.body)
@@ -76,15 +83,18 @@ class UserController {
     }
 
     const { password, name, email } = sanitizedBody
+    let phone
+    try { if (sanitizedBody.phone !== undefined) phone = normalizePhone(sanitizedBody.phone) }
+    catch { return response.status(400).json({ error: 'invalidPhone' }) }
     const id = request.userId 
-    const userData = { password, name, email}
+    const userData = { password, name, email, phone }
 
 
     try {
       await UserService.updateUser(id, userData)
       return response.status(200).json({message: 'Usuário atualizado com sucesso'})
     } catch (error) {
-      return response.status(500).json({ error: err, message: err.message })
+      return response.status(500).json({ error: 'updateFailed' })
     }
    
   }

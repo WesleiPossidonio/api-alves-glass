@@ -1,0 +1,42 @@
+# Local-only opt-in; never combine with the persistence Compose service definitions.
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:2.10.4
+    container_name: feature006-n8n-local
+    restart: unless-stopped
+    # No Docker port publishing on an internal-only network. Local editor
+    # access uses scripts/feature006-n8n-editor.sh on the host (loopback only).
+    networks:
+      - api-private
+    volumes:
+      - n8n_data:/home/node/.n8n
+    environment:
+      DB_TYPE: sqlite
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: http
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+      N8N_BLOCK_FILE_ACCESS_TO_N8N_FILES: "true"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_TEMPLATES_ENABLED: "false"
+      N8N_LOG_LEVEL: warn
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
+      EXECUTIONS_DATA_SAVE_ON_ERROR: none
+      EXECUTIONS_DATA_SAVE_ON_PROGRESS: "false"
+      EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "false"
+      GENERIC_TIMEZONE: America/Sao_Paulo
+      TZ: America/Sao_Paulo
+      # No WEBHOOK_URL: HTTPS ingress is not authorized/configured yet.
+      # No Alves Glass DB credentials, Telegram bot token or n8n->API key yet.
+
+networks:
+  api-private:
+    name: feature006-n8n-api-private
+    driver: bridge
+    internal: true
+
+volumes:
+  n8n_data:
+    name: feature006-n8n-local-data

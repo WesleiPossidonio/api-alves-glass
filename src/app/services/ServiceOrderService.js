@@ -8,6 +8,7 @@ import {
   resumeSuspendedOrder,
   suspendServiceOrder,
   validateServiceOrderRegistration,
+  validateExecutionAddress,
   validateProductMeasurements,
   reportProductNonconformity,
   recordQualityDisposition,
@@ -16,7 +17,7 @@ import {
   isDuplicateServiceOrderNumberError,
   transitionFunctionalServiceOrder,
 } from './serviceOrderDomain.js';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual, createHash } from 'node:crypto';
 import ServiceOrderAssignmentRepository from '../repositories/ServiceOrderAssignmentRepository.js';
 import ServiceOrderRepository from '../repositories/ServiceOrderRepository.js';
 import ServiceOrderEventRepository from '../repositories/ServiceOrderEventRepository.js';
@@ -37,6 +38,9 @@ export class ServiceOrderApplicationError extends Error {
     this.status = status;
   }
 }
+
+const clientExecutionAddress = client => validateExecutionAddress(Object.fromEntries(
+  ['cep', 'rua', 'number_house', 'bairro', 'cidade', 'uf'].map(key => [key, client?.[key]])));
 
 export class ServiceOrderService {
   constructor({
@@ -59,6 +63,11 @@ export class ServiceOrderService {
 
   async register(input, actor) {
     validateServiceOrderRegistration(input);
+    if (input.executionAddress !== undefined && input.copyClientAddress === true)
+      throw new ServiceOrderApplicationError('executionAddressConflict', 422);
+    if (input.copyClientAddress !== undefined && typeof input.copyClientAddress !== 'boolean')
+      throw new ServiceOrderApplicationError('executionAddressInvalid', 422);
+    const suppliedAddress = input.executionAddress === undefined ? null : validateExecutionAddress(input.executionAddress);
     this.assertUser(actor);
     try {
       return await this.database.connection.transaction(async (transaction) => {
@@ -72,9 +81,13 @@ export class ServiceOrderService {
           transaction,
           lock: true,
         });
+        const executionAddress = input.copyClientAddress === true
+          ? clientExecutionAddress(await this.database.models.Client.findByPk(input.clientId, { transaction }))
+          : suppliedAddress;
         const order = await this.orders.create(
           {
             ...input,
+            executionAddress,
             externalNumber: input.externalNumber ?? input.orderNumber,
             createdBy: actor.id,
           },
@@ -121,6 +134,9 @@ export class ServiceOrderService {
             },
           );
         }
+        if (executionAddress) await this.events.append({ aggregateId: order.id, sectorId: order.sector_id,
+          actorUserId: actor.id, eventType: 'ServiceOrderExecutionAddressChanged',
+          payload: { revision: 1 } }, { transaction });
         return order;
       });
     } catch (error) {
@@ -1771,6 +1787,72 @@ export class ServiceOrderService {
       'READ_INTERNAL',
     );
     return order;
+  }
+
+  async updateExecutionAddress(orderId, input, actor) {
+    this.assertUser(actor);
+    if (!input || typeof input !== 'object' || Array.isArray(input) ||
+        Object.keys(input).some(key => !['executionAddress', 'copyClientAddress', 'expectedVersion'].includes(key)) ||
+        (input.copyClientAddress !== undefined && typeof input.copyClientAddress !== 'boolean') ||
+        (input.copyClientAddress === true) === (input.executionAddress !== undefined) ||
+        !/^(0|[1-9][0-9]*)$/.test(String(input.expectedVersion)))
+      throw new ServiceOrderApplicationError('executionAddressInvalid', 422);
+    const supplied = input.executionAddress === undefined ? null : validateExecutionAddress(input.executionAddress);
+    return this.database.connection.transaction(async transaction => {
+      const scope = await this.orders.findById(orderId, { transaction });
+      if (!scope) throw new ServiceOrderApplicationError('serviceOrderNotFound', 404);
+      if (actor.role !== 'admin') {
+        await this.requireCurrentSectorGrant(actor.id, scope.sector_id, { transaction, lock: true });
+        await this.permissions.assertPermission(actor.id, scope.sector_id, 'MANAGE_RESPONSIBILITY', { transaction, lock: true });
+      }
+      const order = await this.orders.findScopedById(orderId, scope.sector_id, { transaction, lock: true });
+      if (!order) throw new ServiceOrderApplicationError('serviceOrderNotFound', 404);
+      const actorRow = await this.database.models.User.findByPk(actor.id, { transaction });
+      if (actorRow?.status_users !== 'active') throw new ServiceOrderApplicationError('serviceOrderNotFound', 404);
+      if (BigInt(order.operational_version) !== BigInt(input.expectedVersion))
+        throw new ServiceOrderApplicationError('serviceOrderVersionMismatch', 412);
+      if (order.administrative_state !== 'ACTIVE' || !['REGISTERED', 'AWAITING_SUPPLIER',
+        'IN_PRODUCTION', 'AWAITING_DELIVERY'].includes(order.functional_status))
+        throw new ServiceOrderApplicationError('executionAddressNotEditable', 409);
+      const address = input.copyClientAddress === true
+        ? clientExecutionAddress(await this.database.models.Client.findByPk(order.client_id, { transaction }))
+        : supplied;
+      await order.update({ execution_address: address,
+        execution_address_revision: order.execution_address_revision + 1 }, { transaction });
+      await this.events.append({ aggregateId: order.id, sectorId: order.sector_id,
+        actorUserId: actor.id, eventType: 'ServiceOrderExecutionAddressChanged',
+        payload: { revision: order.execution_address_revision } }, { transaction });
+      return { serviceOrderId: order.id, addressVersion: order.execution_address_revision,
+        operationalVersion: order.operational_version };
+    });
+  }
+
+  async resolveInstallationServiceOrder({ serviceOrderId, actorId, sectorId, transactionContext }) {
+    if (!transactionContext || !serviceOrderId || !sectorId || !actorId)
+      throw new ServiceOrderApplicationError('installationContractUnavailable', 503);
+    const transaction = transactionContext;
+    // Schedule locks actor/grants first. Keep the same order before locking the OS.
+    const actor = await this.database.models.User.findByPk(actorId, { transaction });
+    if (!actor || actor.status_users !== 'active' || !['admin', 'user'].includes(actor.role))
+      throw new ServiceOrderApplicationError('serviceOrderNotFound', 404);
+    if (actor.role !== 'admin') {
+      if (!await this.orders.lockSectorGrant(actorId, sectorId, { transaction }))
+        throw new ServiceOrderApplicationError('serviceOrderNotFound', 404);
+      if (!await this.permissions.hasPermission(actorId, sectorId, 'READ_INTERNAL', { transaction, lock: true }))
+        throw new ServiceOrderApplicationError('serviceOrderNotFound', 404);
+    }
+    const order = await this.orders.findScopedById(serviceOrderId, sectorId, { transaction, lock: true });
+    if (!order) throw new ServiceOrderApplicationError('serviceOrderNotFound', 404);
+    if (order.administrative_state !== 'ACTIVE' || !['REGISTERED', 'AWAITING_SUPPLIER',
+      'IN_PRODUCTION', 'AWAITING_DELIVERY'].includes(order.functional_status))
+      throw new ServiceOrderApplicationError('serviceOrderNotEligible', 409);
+    if (!order.execution_address) throw new ServiceOrderApplicationError('installationAddressUnavailable', 409);
+    let executionAddress;
+    try { executionAddress = validateExecutionAddress(order.execution_address); }
+    catch { throw new ServiceOrderApplicationError('installationAddressUnavailable', 409); }
+    return { serviceOrderId: order.id, clientId: order.client_id, sectorId: order.sector_id,
+      executionAddress, addressVersionOrFingerprint: createHash('sha256')
+        .update(`${order.execution_address_revision}:${JSON.stringify(executionAddress)}`).digest('hex') };
   }
 
   async getQueue(sectorId, actor, { limit = 50, cursor } = {}) {

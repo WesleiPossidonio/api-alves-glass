@@ -14,6 +14,8 @@ class ServiceOrder extends Model {
         functional_status: { type: Sequelize.STRING(32), allowNull: true },
         administrative_state: { type: Sequelize.STRING(16), allowNull: false },
         operational_version: { type: Sequelize.BIGINT, allowNull: false },
+        execution_address: { type: Sequelize.JSONB, allowNull: true },
+        execution_address_revision: { type: Sequelize.INTEGER, allowNull: false, defaultValue: 0 },
         queue_entered_at: { type: Sequelize.DATE, allowNull: false },
         production_completed: { type: Sequelize.BOOLEAN, allowNull: false },
         is_priority: {

@@ -349,6 +349,15 @@ class ServiceOrderController {
     );
   }
 
+  async updateExecutionAddress(request, response, next) {
+    try {
+      const result = await serviceOrderService.updateExecutionAddress(request.params.id, request.body, actorFrom(request));
+      return response.json({ data: result });
+    } catch (error) {
+      try { return sendError(response, error); } catch (unhandled) { return next(unhandled); }
+    }
+  }
+
   async cancel(request, response, next) {
     return this.adminMutation(request, response, next, () =>
       serviceOrderService.cancel(
