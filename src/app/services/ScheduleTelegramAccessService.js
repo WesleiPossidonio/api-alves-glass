@@ -20,10 +20,11 @@ export const createScheduleTelegramAccessService = (db = Database, invitations =
     return user
   },
 
-  async get(actorId, userId) {
-    const actor = await db.models.User.findByPk(actorId, { attributes: ['id', 'role', 'status_users'] })
+  async get(actorId, userId, transaction) {
+    const options = transaction ? { transaction, lock: transaction.LOCK.UPDATE } : {}
+    const actor = await db.models.User.findByPk(actorId, { ...options, attributes: ['id', 'role', 'status_users'] })
     if (actor?.role !== 'admin' || actor.status_users !== 'active') fail('forbidden', 403)
-    const target = await db.models.User.findByPk(userId, {
+    const target = await db.models.User.findByPk(userId, { ...options,
       attributes: ['id', 'role', 'status_users', 'telegram_access_enabled'],
     })
     if (!target || target.role !== 'user') fail('userNotFound', 404)

@@ -1,6 +1,7 @@
 import { scheduleCalendarController } from './app/controllers/ScheduleCalendarController.js'
 import { scheduleTelegramAccessController } from './app/controllers/ScheduleTelegramAccessController.js'
 import { requestTelegramActivation } from './app/controllers/ScheduleTelegramActivationController.js'
+import { checkTelegramConversationAccess } from './app/controllers/ScheduleTelegramConversationController.js'
 import { createScheduleMachineAuth } from './app/meddleawares/scheduleMachineAuth.js'
 import { reconcileGoogleRemoteDelete } from './app/controllers/ScheduleGoogleRemoteDeleteReconciliationController.js'
 import { Router } from 'express';
@@ -49,11 +50,13 @@ routes.get('/stock/material-code/:code/withdrawal', QrStockController.manualReso
 routes.post('/stock/withdrawals', QrStockController.withdraw.bind(QrStockController))
 // Machine endpoint is deliberately before cookie-session authentication.
 routes.post('/schedule/telegram/machine/activation-requests', createScheduleMachineAuth(), requestTelegramActivation)
+routes.post('/schedule/telegram/machine/conversation-access', createScheduleMachineAuth(), checkTelegramConversationAccess)
 routes.use('/client/budgets', createClientBudgetPdfRouter());
 routes.use('/budgets', createBudgetPdfRouter());
 routes.use('/sectors', createBudgetPermissionRouter());
 routes.use(authMiddlewares);
 routes.get('/schedule/telegram/users/:userId/access', requireAdmin, scheduleTelegramAccessController.get)
+routes.get('/schedule/telegram/users/:userId/invitations/status', requireAdmin, scheduleTelegramAccessController.status)
 routes.put('/schedule/telegram/users/:userId/access', requireAdmin, scheduleTelegramAccessController.enable)
 routes.delete('/schedule/telegram/users/:userId/access', requireAdmin, scheduleTelegramAccessController.revoke)
 routes.post('/schedule/telegram/users/:userId/invitations', requireAdmin, scheduleTelegramAccessController.resend)

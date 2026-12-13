@@ -38,16 +38,35 @@ export function createScheduleTelegramIdentityService(db = Database, verifyOrigi
         const [inviteLookup] = await connection.query(`SELECT user_id FROM schedule_telegram_invites
           WHERE token_hash=:hash`, { replacements: { hash: tokenHash(token) }, transaction, type: QueryTypes.SELECT })
         if (!inviteLookup) throw invitationError('invalidInvite')
+        // Serialize with INSERT/UPDATE of any User, including a new account with
+        // the same phone. Row locks alone cannot protect the absence of a duplicate.
+        // Acquire the table lock before the invited user's row. A concurrent admin
+        // may already hold that row and need ROW EXCLUSIVE to update it; NOWAIT
+        // below fails closed rather than deadlocking with that admin's update.
+        await connection.query('LOCK TABLE public.users IN SHARE MODE', { transaction })
+        await connection.query('SELECT id FROM public.users WHERE id=:userId FOR UPDATE NOWAIT',
+          { replacements: { userId: inviteLookup.user_id }, transaction, type: QueryTypes.SELECT })
         // Same serialization point as admin revoke and invitation creation.
-        const user = await db.models.User.findByPk(inviteLookup.user_id,
-          { transaction, lock: transaction.LOCK.UPDATE })
+        const user = await db.models.User.findByPk(inviteLookup.user_id, { transaction })
         if (!user || user.role !== 'user' || user.status_users !== 'active' || !user.telegram_access_enabled ||
           user.phone !== contact.phone) throw invitationError('invalidInvite')
+        // User.phone is stored in canonical E.164 form (UserController/DB CHECK);
+        // the contact has already passed through the shared normalizePhone helper.
+        const [duplicate] = await connection.query(`SELECT 1 FROM public.users
+          WHERE phone=:phone AND id<>:userId AND status_users='active' LIMIT 1`,
+        { replacements: { phone: contact.phone, userId: user.id }, transaction, type: QueryTypes.SELECT })
+        if (duplicate) throw invitationError('invalidInvite')
         const [invite] = await connection.query(`SELECT id,phone_snapshot FROM schedule_telegram_invites
           WHERE token_hash=:hash AND user_id=:userId AND consumed_at IS NULL AND revoked_at IS NULL
             AND expires_at>now() FOR UPDATE`, { replacements: { hash: tokenHash(token), userId: user.id },
           transaction, type: QueryTypes.SELECT })
         if (!invite || invite.phone_snapshot !== contact.phone) throw invitationError('invalidInvite')
+        // Only verified ingress reaches this transaction. A conflicting update rolls
+        // back without consuming the invitation or creating a binding.
+        const [claimed] = await connection.query(`INSERT INTO schedule_telegram_updates (update_id)
+          VALUES (:updateId) ON CONFLICT DO NOTHING RETURNING update_id`,
+        { replacements: { updateId: contact.updateId }, transaction, type: QueryTypes.SELECT })
+        if (!claimed) throw invitationError('telegramIdentityConflict')
         // Unique telegram_user_id and update_id protect independent workers as well.
         const [conflict] = await connection.query(`SELECT user_id FROM schedule_telegram_bindings
           WHERE telegram_user_id=:telegramId OR update_id=:updateId FOR UPDATE`,
@@ -67,6 +86,7 @@ export function createScheduleTelegramIdentityService(db = Database, verifyOrigi
           action: 'TELEGRAM_BINDING_ACTIVATED', metadata: { affectedUserId: user.id } }, { transaction })
         return { activated: true }
       }).catch(error => {
+        if (error?.parent?.code === '55P03') throw invitationError('invalidInvite')
         if (error?.parent?.code === '23505') throw invitationError('telegramIdentityConflict')
         throw error
       })
