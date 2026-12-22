@@ -18,8 +18,8 @@ const requiredUri = (name, raw, protocol) => {
   return raw
 }
 
-export function readCqrsConfig(env = process.env) {
-  const mongodbUri = requiredUri('MONGODB_URI', env.MONGODB_URI, ['mongodb:', 'mongodb+srv:'])
+export function readCqrsConfig(env = process.env, { rabbitOnly = false } = {}) {
+  const mongodbUri = rabbitOnly ? undefined : requiredUri('MONGODB_URI', env.MONGODB_URI, ['mongodb:', 'mongodb+srv:'])
   const rabbitmqUrl = requiredUri('RABBITMQ_URL', env.RABBITMQ_URL, ['amqp:', 'amqps:'])
   const databaseName = env.MONGODB_DATABASE || ''
   if (databaseName && !/^[\w.-]+$/.test(databaseName)) throw new Error('MONGODB_DATABASE contains invalid characters')
@@ -33,13 +33,14 @@ export function readCqrsConfig(env = process.env) {
   })
 }
 
-export function createCqrsConnections({ config: suppliedConfig, mongoClientFactory, rabbitConnect } = {}) {
+export function createCqrsConnections({ config: suppliedConfig, mongoClientFactory, rabbitConnect, rabbitOnly = false } = {}) {
   let mongoClientPromise
   let rabbitConnectionPromise
-  const getConfig = () => suppliedConfig ?? readCqrsConfig()
+  const getConfig = () => suppliedConfig ?? readCqrsConfig(process.env, { rabbitOnly })
 
   return {
     async getMongoClient() {
+      if (rabbitOnly) throw new Error('mongo_not_authorized_for_publisher')
       if (!mongoClientPromise) {
         const config = getConfig()
         const factory = mongoClientFactory ?? (await import('mongodb')).MongoClient

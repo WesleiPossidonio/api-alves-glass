@@ -3,6 +3,7 @@ import Database from '../../database/index.js';
 import { randomUUID } from 'node:crypto';
 import { createCqrsConnections } from '../../config/cqrs.js';
 import { Op } from 'sequelize';
+import { supervise, pauseUntilNextCycle } from '../../operations/lifecycle.js';
 
 import {
   SERVICE_ORDER_EXCHANGE,
@@ -20,9 +21,30 @@ export class ServiceOrderOutboxPublisher {
     maxAttempts = 12,
   } = {}) {
     this.database = database;
-    this.connections = connections ?? createCqrsConnections();
+    this.connections = connections ?? createCqrsConnections({ rabbitOnly: true });
     this.publisherId = publisherId;
     this.maxAttempts = maxAttempts;
+    this.stopping = false;
+    this.inFlight = Promise.resolve();
+  }
+
+  async start({ intervalMs = 1000, signal } = {}) {
+    this.stopping = false;
+    while (!this.stopping && !signal?.aborted) {
+      try {
+        this.inFlight = this.publishBatch();
+        await this.inFlight;
+      } catch {
+        if (!this.stopping) console.error('ServiceOrder outbox cycle failed');
+      }
+      if (!this.stopping && !signal?.aborted) await pauseUntilNextCycle(intervalMs, signal);
+    }
+  }
+
+  async stop() {
+    this.stopping = true;
+    // start() already handles cycle failures; shutdown only waits for completion.
+    try { await this.inFlight.catch(() => {}); } finally { await this.connections.close?.(); }
   }
 
   async claim(limit = 50, leaseMs = 30000) {
@@ -166,15 +188,7 @@ if (
   import.meta.url === new URL(`file://${process.argv[1]}`).href
 ) {
   const publisher = new ServiceOrderOutboxPublisher();
-  const poll = async () => {
-    try {
-      await publisher.publishBatch();
-    } finally {
-      setTimeout(poll, 1000).unref();
-    }
-  };
-  poll().catch((error) => {
-    console.error('ServiceOrder outbox publisher stopped', error);
-    process.exitCode = 1;
-  });
+  supervise({ name: 'ServiceOrder Outbox', start: signal => publisher.start({ signal }), stop: async () => {
+    try { await publisher.stop(); } finally { await Database.connection.close(); }
+  } });
 }

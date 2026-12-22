@@ -1,0 +1,207 @@
+# Candidate topology only. No deploy/migration/backup/bootstrap is performed by this file.
+# Use an approved project name and tested image digest. Only the API attaches to the
+# existing Tideon edge network; dependencies remain private and no ports are published.
+name: alvesglass-homologation
+
+x-runtime: &runtime
+  image: ${HOMOLOGATION_RUNTIME_IMAGE:?approved runtime image digest required}
+  restart: unless-stopped
+  init: false
+  security_opt: [no-new-privileges:true]
+  healthcheck:
+    interval: 20s
+    timeout: 10s
+    retries: 3
+    start_period: 30s
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${HOMOLOGATION_DB_NAME:?database name required}
+      POSTGRES_USER: ${HOMOLOGATION_PG_ADMIN_USER:?admin user required}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+    secrets: [postgres_admin_password]
+    volumes: [pg_data:/var/lib/postgresql/data]
+    networks: [pg_net]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mongodb:
+    image: mongo:8
+    restart: unless-stopped
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - 'cp /run/secrets/mongo_keyfile /tmp/mongo-keyfile && chown mongodb:mongodb /tmp/mongo-keyfile && chmod 400 /tmp/mongo-keyfile && export MONGO_INITDB_ROOT_USERNAME="$$(cat /run/secrets/mongo_root_user)" && export MONGO_INITDB_ROOT_PASSWORD="$$(cat /run/secrets/mongo_root_password)" && exec docker-entrypoint.sh mongod --replSet homologation-rs --bind_ip_all --auth --keyFile /tmp/mongo-keyfile'
+    secrets: [mongo_keyfile, mongo_root_user, mongo_root_password]
+    volumes: [mongo_data:/data/db]
+    networks: [mongo_net]
+    # Replica-set initiation + application roles are explicit gated bootstrap steps, not healthcheck side effects.
+    healthcheck:
+      test: [CMD, mongosh, --quiet, --eval, 'quit(db.adminCommand({hello:1}).isWritablePrimary ? 0 : 1)']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:4
+    restart: unless-stopped
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - 'export RABBITMQ_DEFAULT_USER="$$(cat /run/secrets/rabbit_root_user)"; export RABBITMQ_DEFAULT_PASS="$$(cat /run/secrets/rabbit_root_password)"; exec docker-entrypoint.sh rabbitmq-server'
+    secrets: [rabbit_root_user, rabbit_root_password]
+    volumes: [rabbit_data:/var/lib/rabbitmq]
+    networks: [rabbit_net]
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, ping]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: ${HOMOLOGATION_MINIO_IMAGE:?approved MinIO image digest required}
+    user: "0:0"
+    restart: unless-stopped
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - 'export MINIO_ROOT_USER="$$(cat /run/secrets/minio_root_user)"; export MINIO_ROOT_PASSWORD="$$(cat /run/secrets/minio_root_password)"; exec setpriv --reuid=10001 --regid=10001 --clear-groups minio server /data'
+    secrets: [minio_root_user, minio_root_password]
+    volumes: [minio_data:/data]
+    networks: [minio_net]
+    healthcheck:
+      test: [CMD, curl, -fsS, http://127.0.0.1:9000/minio/health/live]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    # Buckets, app identities and private policy must be provisioned/verified by the authorized operator.
+
+  api:
+    <<: *runtime
+    environment:
+      NODE_ENV: production
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: ${HOMOLOGATION_DB_NAME:?database name required}
+      DB_USERNAME: ${HOMOLOGATION_DB_USER:?database user required}
+      MONGODB_DATABASE: ${HOMOLOGATION_MONGO_DB:?mongo database required}
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: "9000"
+      MINIO_USE_SSL: "false"
+      MINIO_PUBLIC_BUCKET: ${HOMOLOGATION_PUBLIC_BUCKET:?public bucket required}
+      MINIO_PRIVATE_BUCKET: ${HOMOLOGATION_PRIVATE_BUCKET:?private bucket required}
+      MINIO_BUCKET: ${HOMOLOGATION_PRIVATE_BUCKET:?private bucket required}
+    command: [node, src/operations/launch.js, api]
+    secrets: [api_DB_PASSWORD, api_MONGODB_URI, api_MINIO_ACCESS_KEY, api_MINIO_SECRET_KEY, api_SECRET_KAY, api_PIN_LOOKUP_SECRET, api_STOCK_REPORT_CURSOR_SECRET, api_SERVICE_ORDER_CURSOR_SECRET]
+    networks: [pg_net, mongo_net, minio_net, access_net, tideon-proxy]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: tideon-proxy
+      traefik.http.routers.alvesglass.rule: Host(`${HOMOLOGATION_TRAEFIK_DOMAIN:?Traefik homologation domain required}`)
+      traefik.http.routers.alvesglass.entrypoints: websecure
+      traefik.http.routers.alvesglass.tls: "true"
+      traefik.http.routers.alvesglass.tls.certresolver: ${HOMOLOGATION_TRAEFIK_CERT_RESOLVER:?Traefik ACME resolver required}
+      traefik.http.services.alvesglass.loadbalancer.server.port: "3000"
+    healthcheck:
+      test: [CMD, node, src/operations/probe.js, api, ready]
+
+  inventory-outbox:
+    <<: *runtime
+    environment:
+      NODE_ENV: production
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: ${HOMOLOGATION_DB_NAME:?database name required}
+      DB_USERNAME: ${HOMOLOGATION_INVENTORY_OUTBOX_DB_USER:?inventory publisher user required}
+    command: [node, src/operations/launch.js, inventory-outbox]
+    secrets: [inventory-outbox_DB_PASSWORD, inventory-outbox_RABBITMQ_URL]
+    networks: [pg_net, rabbit_net]
+    healthcheck:
+      test: [CMD, node, src/operations/probe.js, inventory-outbox, live]
+
+  inventory-consumer:
+    <<: *runtime
+    environment:
+      NODE_ENV: production
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: ${HOMOLOGATION_DB_NAME:?database name required}
+      DB_USERNAME: ${HOMOLOGATION_INVENTORY_CONSUMER_DB_USER:?inventory consumer user required}
+      MONGODB_DATABASE: ${HOMOLOGATION_MONGO_DB:?mongo database required}
+    command: [node, src/operations/launch.js, inventory-consumer]
+    secrets: [inventory-consumer_DB_PASSWORD, inventory-consumer_MONGODB_URI, inventory-consumer_RABBITMQ_URL]
+    networks: [pg_net, mongo_net, rabbit_net]
+    healthcheck:
+      test: [CMD, node, src/operations/probe.js, inventory-consumer, live]
+
+  service-orders-outbox:
+    <<: *runtime
+    environment:
+      NODE_ENV: production
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: ${HOMOLOGATION_DB_NAME:?database name required}
+      DB_USERNAME: ${HOMOLOGATION_SERVICE_ORDERS_OUTBOX_DB_USER:?service order publisher user required}
+    command: [node, src/operations/launch.js, service-orders-outbox]
+    secrets: [service-orders-outbox_DB_PASSWORD, service-orders-outbox_RABBITMQ_URL]
+    networks: [pg_net, rabbit_net]
+    healthcheck:
+      test: [CMD, node, src/operations/probe.js, service-orders-outbox, live]
+
+  service-orders-consumer:
+    <<: *runtime
+    environment:
+      NODE_ENV: production
+      MONGODB_DATABASE: ${HOMOLOGATION_MONGO_DB:?mongo database required}
+    command: [node, src/operations/launch.js, service-orders-consumer]
+    secrets: [service-orders-consumer_MONGODB_URI, service-orders-consumer_RABBITMQ_URL]
+    networks: [mongo_net, rabbit_net]
+    healthcheck:
+      test: [CMD, node, src/operations/probe.js, service-orders-consumer, live]
+
+networks:
+  pg_net: { internal: true }
+  mongo_net: { internal: true }
+  rabbit_net: { internal: true }
+  minio_net: { internal: true }
+  access_net: { internal: true }
+  tideon-proxy:
+    external: true
+    name: tideon-proxy
+
+volumes:
+  pg_data:
+  mongo_data:
+  rabbit_data:
+  minio_data:
+
+# Compose secrets are file mounts only; no actual secret or default credential is stored here.
+secrets:
+  postgres_admin_password: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/postgres_admin_password' }
+  mongo_keyfile: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/mongo_keyfile' }
+  mongo_root_user: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/mongo_root_user' }
+  mongo_root_password: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/mongo_root_password' }
+  rabbit_root_user: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/rabbit_root_user' }
+  rabbit_root_password: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/rabbit_root_password' }
+  minio_root_user: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/minio_root_user' }
+  minio_root_password: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/minio_root_password' }
+  api_DB_PASSWORD: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/api_DB_PASSWORD' }
+  api_MONGODB_URI: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/api_MONGODB_URI' }
+  api_MINIO_ACCESS_KEY: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/api_MINIO_ACCESS_KEY' }
+  api_MINIO_SECRET_KEY: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/api_MINIO_SECRET_KEY' }
+  api_SECRET_KAY: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/api_SECRET_KAY' }
+  api_PIN_LOOKUP_SECRET: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/api_PIN_LOOKUP_SECRET' }
+  api_STOCK_REPORT_CURSOR_SECRET: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/api_STOCK_REPORT_CURSOR_SECRET' }
+  api_SERVICE_ORDER_CURSOR_SECRET: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/api_SERVICE_ORDER_CURSOR_SECRET' }
+  inventory-outbox_DB_PASSWORD: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/inventory-outbox_DB_PASSWORD' }
+  inventory-outbox_RABBITMQ_URL: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/inventory-outbox_RABBITMQ_URL' }
+  inventory-consumer_DB_PASSWORD: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/inventory-consumer_DB_PASSWORD' }
+  inventory-consumer_MONGODB_URI: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/inventory-consumer_MONGODB_URI' }
+  inventory-consumer_RABBITMQ_URL: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/inventory-consumer_RABBITMQ_URL' }
+  service-orders-outbox_DB_PASSWORD: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/service-orders-outbox_DB_PASSWORD' }
+  service-orders-outbox_RABBITMQ_URL: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/service-orders-outbox_RABBITMQ_URL' }
+  service-orders-consumer_MONGODB_URI: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/service-orders-consumer_MONGODB_URI' }
+  service-orders-consumer_RABBITMQ_URL: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/service-orders-consumer_RABBITMQ_URL' }

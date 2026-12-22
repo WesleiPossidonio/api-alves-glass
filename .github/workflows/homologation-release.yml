@@ -1,0 +1,219 @@
+name: Alves Glass release (gated; no remote deploy)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: 'Approved commit pointed to by the protected version tag'
+        required: true
+      source_tag:
+        description: 'Protected version tag (vMAJOR.MINOR.PATCH)'
+        required: true
+      approval_record:
+        description: 'Protected release decision reference (no secret)'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alvesglass-homologation-promotion
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # Fail closed: do not enable until integration/image-security gates and R are evidenced.
+    if: false
+    # GitHub environment approval must occur before publication when this job is
+    # explicitly authorized. The environment itself still requires configuration
+    # by the project owner; no reviewer identity is encoded here.
+    environment: alvesglass-homologation-approval
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      runtime: ghcr.io/wesleipossidonio/alvesglass-homologation-runtime@${{ steps.runtime-image.outputs.digest }}
+      migrations: ghcr.io/wesleipossidonio/alvesglass-homologation-migrations@${{ steps.migrations-image.outputs.digest }}
+      bootstrap: ghcr.io/wesleipossidonio/alvesglass-homologation-bootstrap@${{ steps.bootstrap-image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_tag }}
+      - name: Match protected commit exactly
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          APPROVAL_RECORD: ${{ inputs.approval_record }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SOURCE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git describe --exact-match --tags HEAD)" = "$SOURCE_TAG"
+          test -n "$APPROVAL_RECORD"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: yarn
+      - run: yarn install --frozen-lockfile
+      - name: Unit and contract gates (integration still requires an authorized fixture)
+        run: node src/operations/test-gate.js unit budgets-unit budgets-contract operations
+      - name: Build and inspect exact candidate images
+        run: |
+          for target in runtime migrations minio-bootstrap; do
+            docker build --target "$target" -f docker/Dockerfile.homologation -t "alvesglass-$target:$GITHUB_SHA" .
+          done
+          docker run --rm --network none --entrypoint node "alvesglass-runtime:$GITHUB_SHA" -e "require('argon2')"
+          docker run --rm --network none --entrypoint qpdf "alvesglass-runtime:$GITHUB_SHA" --version
+      # Registry promotion is disabled until protected source, integration/image-security
+      # gates, package access and human release policy have been reviewed (T013–T016).
+      - name: Configure Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Login GHCR (only after release gate)
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish tested image bytes and record registry digests
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: echo "Publishing repository ${REPOSITORY,,} by immutable digest"
+      - name: Publish runtime image
+        id: runtime-image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile.homologation
+          target: runtime
+          push: true
+          platforms: linux/amd64
+          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-runtime:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Publish migrations image
+        id: migrations-image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile.homologation
+          target: migrations
+          push: true
+          platforms: linux/amd64
+          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-migrations:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Publish MinIO bootstrap image
+        id: bootstrap-image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile.homologation
+          target: minio-bootstrap
+          push: true
+          platforms: linux/amd64
+          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-bootstrap:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  approve:
+    needs: publish
+    if: needs.publish.result == 'success' && needs.publish.outputs.runtime != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_tag }}
+      - name: Produce operator handoff only (no remote credentials)
+        env:
+          RUNTIME: ${{ needs.publish.outputs.runtime }}
+          MIGRATIONS: ${{ needs.publish.outputs.migrations }}
+          BOOTSTRAP: ${{ needs.publish.outputs.bootstrap }}
+          SOURCE_COMMIT: ${{ inputs.source_sha }}
+          APPROVAL: ${{ inputs.approval_record }}
+        run: |
+          set -euo pipefail
+          test -n "$RUNTIME" && test -n "$MIGRATIONS" && test -n "$BOOTSTRAP"
+          printf 'APPROVED HANDOFF commit=%s runtime=%s migrations=%s bootstrap=%s reference=%s\n' "$GITHUB_SHA" "$RUNTIME" "$MIGRATIONS" "$BOOTSTRAP" "$APPROVAL" >> "$GITHUB_STEP_SUMMARY"
+          node -e 'const fs = require("node:fs"); const [out, sourceCommit, runtime, migrations, bootstrap] = process.argv.slice(1); fs.writeFileSync(out, JSON.stringify({ application: "alves-glass", target: "/opt/tideon/apps/alves-glass", project: "alvesglass-homologation", platform: "linux/amd64", sourceCommit, images: { runtime, migrations, bootstrap }, compose: { base: "deploy/homologation/compose.yml", jobs: "deploy/homologation/compose.jobs.yml" } }))' "$RUNNER_TEMP/promotion-input.json" "$SOURCE_COMMIT" "$RUNTIME" "$MIGRATIONS" "$BOOTSTRAP"
+          node deploy/homologation/promotion-manifest.mjs "$RUNNER_TEMP/promotion-input.json" "$RUNNER_TEMP/alvesglass-promotion-manifest.json"
+          cat "$RUNNER_TEMP/alvesglass-promotion-manifest.json" >> "$GITHUB_STEP_SUMMARY"
+      # Operator: verify target/backup/restore/schema and run the manual migration
+      # profile before deploying these digests. Validate internal health and CQRS.
+      # Roll back ONLY to a recorded compatible prior image digest; never undo DDL.
+
+  deploy-vps:
+    # Prepared remote handoff. Keep disabled until the owner verifies the VPS inventory,
+    # target isolation, remote secret files, Mongo RS bootstrap, backup/restore evidence,
+    # and explicitly authorizes the first remote execution.
+    if: false
+    needs: [publish, approve]
+    environment: alvesglass-homologation-approval
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_tag }}
+      - name: Validate protected source and deployment inputs
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          TARGET_DIR: ${{ secrets.HOMOLOGATION_TARGET_DIR }}
+          COMPOSE_PROJECT: ${{ secrets.HOMOLOGATION_COMPOSE_PROJECT }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git describe --exact-match --tags HEAD)" = "$SOURCE_TAG"
+          [[ "$TARGET_DIR" =~ ^/opt/[a-zA-Z0-9._/-]+$ ]]
+          [[ "$COMPOSE_PROJECT" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{2,63}$ ]]
+      - name: Install SSH trust material
+        env:
+          KNOWN_HOSTS: ${{ secrets.TIDEON_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+      - name: Install release files on the isolated target
+        env:
+          DEPLOY_KEY_B64: ${{ secrets.TIDEON_DEPLOY_SSH_KEY_B64 }}
+          TARGET_DIR: ${{ secrets.HOMOLOGATION_TARGET_DIR }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/homologation.key"
+          printf '%s' "$DEPLOY_KEY_B64" | base64 --decode > "$key"
+          chmod 600 "$key"
+          ssh-keygen -y -f "$key" > /dev/null
+          test -n "$TARGET_DIR"
+          echo 'SSH material validated; executor invocation intentionally withheld until the Tideon multi-image contract is confirmed.'
+      - name: Execute only the pre-authorized remote handoff
+        env:
+          DEPLOY_KEY_B64: ${{ secrets.TIDEON_DEPLOY_SSH_KEY_B64 }}
+          TARGET_DIR: ${{ secrets.HOMOLOGATION_TARGET_DIR }}
+          COMPOSE_PROJECT: ${{ secrets.HOMOLOGATION_COMPOSE_PROJECT }}
+          RUNTIME: ${{ needs.publish.outputs.runtime }}
+          MIGRATIONS: ${{ needs.publish.outputs.migrations }}
+          BOOTSTRAP: ${{ needs.publish.outputs.bootstrap }}
+          SOURCE_COMMIT: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/homologation.key"
+          printf '%s' "$DEPLOY_KEY_B64" | base64 --decode > "$key"
+          chmod 600 "$key"
+          ssh-keygen -y -f "$key" > /dev/null
+          [[ -n "$TARGET_DIR" && -n "$COMPOSE_PROJECT" && -n "$RUNTIME" && -n "$MIGRATIONS" && -n "$BOOTSTRAP" ]]
+          node -e 'const fs = require("node:fs"); const [out, sourceCommit, target, project, runtime, migrations, bootstrap] = process.argv.slice(1); fs.writeFileSync(out, JSON.stringify({ application: "alves-glass", target, project, platform: "linux/amd64", sourceCommit, images: { runtime, migrations, bootstrap }, compose: { base: "deploy/homologation/compose.yml", jobs: "deploy/homologation/compose.jobs.yml" } }))' "$RUNNER_TEMP/promotion-input.json" "$SOURCE_COMMIT" "$TARGET_DIR" "$COMPOSE_PROJECT" "$RUNTIME" "$MIGRATIONS" "$BOOTSTRAP"
+          node deploy/homologation/promotion-manifest.mjs "$RUNNER_TEMP/promotion-input.json" "$RUNNER_TEMP/alvesglass-promotion-manifest.json"
+          install -m 600 "$RUNNER_TEMP/alvesglass-promotion-manifest.json" "$RUNNER_TEMP/alvesglass-promotion-manifest.ready.json"
+          echo 'Tideon executor call withheld: its existing contract documents only deploy ci-smoke <digest>, not the Alves Glass three-image Compose handoff.'

@@ -35,6 +35,10 @@
     "test:integration:cqrs": "node --test tests/integration/stock/cqrs-real.integration.test.js"
   },
   "type": "module",
+  "resolutions": {
+    "proxy-addr": "2.0.8",
+    "cross-spawn": "7.1.1"
+  },
   "keywords": [],
   "author": "",
   "license": "ISC",

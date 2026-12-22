@@ -1,0 +1,69 @@
+name: Alves Glass homologation candidate (no publish or deploy)
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homologation-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: yarn
+      - name: Install locked dependencies
+        run: yarn install --frozen-lockfile
+      - name: Infrastructure-free suites (zero skips required)
+        run: node src/operations/test-gate.js unit budgets-unit budgets-contract operations
+      - name: Reject unapproved integration selection
+        run: |
+          if [ "${RUN_FEATURE_FIXTURES:-no}" != yes ]; then
+            echo 'Feature 003-005 integration fixtures require explicit authorized runner selection; no fixture was silently substituted.'
+          else
+            echo 'RUN_FEATURE_FIXTURES=yes requires the approved fixture harness to be supplied by the authorized runner.'
+            exit 1
+          fi
+      # Integration suites require an authorized isolated fixture; no skip counts as approval.
+      # ci.yml remains the existing PR unit gate. Budget contracts and integration
+      # suites require explicit selection/fixture before they can gate a release.
+      - name: Build candidate runtime and separate CLI
+        run: |
+          docker build --target runtime -f docker/Dockerfile.homologation -t alvesglass-candidate-runtime:${{ github.sha }} .
+          docker build --target migrations -f docker/Dockerfile.homologation -t alvesglass-candidate-migrations:${{ github.sha }} .
+          docker build --target minio-bootstrap -f docker/Dockerfile.homologation -t alvesglass-candidate-bootstrap:${{ github.sha }} .
+      - name: Check runtime dependencies without starting the stack
+        run: |
+          docker run --rm --network none --entrypoint node alvesglass-candidate-runtime:${{ github.sha }} -e "require('argon2'); console.log(process.version)"
+          docker run --rm --network none --entrypoint qpdf alvesglass-candidate-runtime:${{ github.sha }} --version
+          docker run --rm --network none --entrypoint sh alvesglass-candidate-runtime:${{ github.sha }} -ec 'test "$(id -u)" != 0; test ! -e node_modules/.bin/sequelize-cli; test ! -e src/database/migrations'
+          docker run --rm --network none --entrypoint node alvesglass-candidate-runtime:${{ github.sha }} src/operations/launch.js invalid-role >/dev/null 2>&1 && exit 1 || test "$?" -eq 1
+      - name: Audit production dependency advisories
+        run: |
+          set +e
+          yarn audit --groups dependencies optionalDependencies --json > yarn-audit.json
+          audit_status=$?
+          set -e
+          node -e "const fs=require('fs'); const rows=fs.readFileSync('yarn-audit.json','utf8').split(/\\n/).filter(Boolean).map(JSON.parse); const summary=rows.find(r=>r.type==='auditSummary')?.data?.vulnerabilities||{}; console.log(JSON.stringify(summary)); if((summary.critical||0)>0) process.exit(1)"
+          test "$audit_status" -eq 0 || echo 'Yarn reported non-critical advisories; critical count is zero and publish remains separately gated.'
+      - name: Record local candidate image identity (not a GHCR digest)
+        run: |
+          docker image inspect alvesglass-candidate-runtime:${{ github.sha }} --format 'runtime image ID={{.Id}} architecture={{.Architecture}}'
+          docker image inspect alvesglass-candidate-migrations:${{ github.sha }} --format 'migrations image ID={{.Id}} architecture={{.Architecture}}'
+          docker image inspect alvesglass-candidate-bootstrap:${{ github.sha }} --format 'bootstrap image ID={{.Id}} architecture={{.Architecture}}'
+      # No GHCR login, packages:write, remote host, migration or deploy here.
+      # Publication needs T013–T016 approvals and the real, tested registry digest.

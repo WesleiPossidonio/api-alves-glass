@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import InventoryOutboxDeliveryRepository from '../repositories/InventoryOutboxDeliveryRepository.js'
-import { cqrsConnections } from '../../config/cqrs.js'
+import { createCqrsConnections } from '../../config/cqrs.js'
+import Database from '../../database/index.js'
+import { supervise, pauseUntilNextCycle } from '../../operations/lifecycle.js'
 
 const EXCHANGE = 'alves.inventory.events.v1'
 const QUEUE = 'alves.inventory.projection.v1'
@@ -12,7 +14,7 @@ export function retryDelay(attempt, baseMs = 1000, ceilingMs = 300000) {
 }
 
 export class InventoryOutboxPublisher {
-  constructor({ repository = InventoryOutboxDeliveryRepository, connections = cqrsConnections, workerId = randomUUID(), batchSize = 20, leaseMs = 30000, maxAttempts = 12, logger = console, topology = {} } = {}) {
+  constructor({ repository = InventoryOutboxDeliveryRepository, connections = createCqrsConnections({ rabbitOnly: true }), workerId = randomUUID(), batchSize = 20, leaseMs = 30000, maxAttempts = 12, logger = console, topology = {} } = {}) {
     this.repository = repository
     this.connections = connections
     this.workerId = workerId
@@ -98,26 +100,22 @@ export class InventoryOutboxPublisher {
     while (!this.stopping && !signal?.aborted) {
       try { this.inFlight = this.publishBatch(); await this.inFlight }
       catch (error) { this.logger.error?.('Inventory Outbox worker cycle failed', { error: error?.message }) }
-      if (!this.stopping && !signal?.aborted) await new Promise(resolve => {
-        const timer = setTimeout(resolve, intervalMs)
-        signal?.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
-      })
+      if (!this.stopping && !signal?.aborted) await pauseUntilNextCycle(intervalMs, signal)
     }
   }
 
   async stop() {
     this.stopping = true
-    await this.inFlight
-    await this.connections.close?.()
+    // start() already handles cycle failures; shutdown only waits for completion.
+    try { await this.inFlight.catch(() => {}) } finally { await this.connections.close?.() }
   }
 }
 
 if (process.argv[1] && process.argv[1].endsWith('InventoryOutboxPublisher.js')) {
   const worker = new InventoryOutboxPublisher()
-  const stop = async () => { await worker.stop(); await cqrsConnections.close(); process.exit(0) }
-  process.once('SIGINT', stop)
-  process.once('SIGTERM', stop)
-  worker.start().catch(error => { console.error('Inventory Outbox worker terminated', error); process.exitCode = 1 })
+  supervise({ name: 'Inventory Outbox', start: signal => worker.start({ signal }), stop: async () => {
+    try { await worker.stop() } finally { await Database.connection.close() }
+  } })
 }
 
 export { EXCHANGE as INVENTORY_EXCHANGE, QUEUE as INVENTORY_QUEUE, ROUTING_KEY as INVENTORY_ROUTING_KEY }

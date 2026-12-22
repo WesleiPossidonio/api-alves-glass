@@ -1,0 +1,47 @@
+# Build only with an explicitly approved, disposable fixture (gate I).
+# The release must record the platform-specific image digest; never deploy by tag alone.
+FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS base
+RUN apk add --no-cache qpdf=12.3.2-r0 qpdf-libs=12.3.2-r0 && qpdf --version
+WORKDIR /app
+COPY package.json yarn.lock ./
+
+FROM base AS dependencies
+RUN yarn install --frozen-lockfile --production=true && node -e "require('argon2')"
+
+FROM dependencies AS runtime
+COPY --chown=node:node src/app ./src/app
+COPY --chown=node:node src/config ./src/config
+COPY --chown=node:node src/operations ./src/operations
+COPY --chown=node:node src/database/index.js ./src/database/index.js
+COPY --chown=node:node src/app.js src/routes.js src/server.js ./src/
+USER node
+EXPOSE 3000
+# The Compose uses the fixed role launcher (file-backed secrets); no shell or env_file.
+# node src/app/services/InventoryOutboxPublisher.js
+# node src/app/services/InventoryProjectionConsumer.js
+# node src/app/services/ServiceOrderOutboxPublisher.js
+# node src/app/services/ServiceOrderProjectionConsumer.js
+# Health: node src/operations/probe.js <api|inventory-outbox|inventory-consumer|service-orders-outbox|service-orders-consumer> <live|ready>
+CMD ["node", "src/server.js"]
+
+# One-shot migration image, never the API CMD. sequelize-cli is a devDependency
+# in the existing lockfile; dev tools are confined to this stage, not runtime.
+FROM base AS migrations
+RUN yarn install --frozen-lockfile --production=false && test -x ./node_modules/.bin/sequelize-cli
+COPY --chown=node:node .sequelizerc ./.sequelizerc
+COPY --chown=node:node src/config/sequelize-cli.cjs ./src/config/sequelize-cli.cjs
+COPY --chown=node:node src/database/migrations ./src/database/migrations
+COPY --chown=node:node src/operations/migrate.js ./src/operations/migrate.js
+USER node
+CMD ["node", "src/operations/migrate.js", "status"]
+# db:migrate is an explicit, separately authorized one-shot command (gate M).
+
+# Explicit MinIO bootstrap image; never part of the running API image or default stack.
+FROM dependencies AS minio-bootstrap
+COPY --chown=node:node src/operations/bootstrap-minio.js ./src/operations/bootstrap-minio.js
+COPY --chown=node:node tests/support/budgets/iam-zip.js ./tests/support/budgets/iam-zip.js
+USER node
+CMD ["node", "src/operations/bootstrap-minio.js"]
+
+# Keep the default build target as the application runtime, never the bootstrap job.
+FROM runtime AS final

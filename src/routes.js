@@ -21,6 +21,7 @@ import { requireAdmin, requireClient, requireUser } from './app/meddleawares/aut
 import { requireOwner } from './app/meddleawares/ownership.js'
 
 import { createBudgetPdfRouter, createClientBudgetPdfRouter, createBudgetPermissionRouter } from './app/meddleawares/budgetPdfHttp.js';
+import budgetPdfAvailability from './app/meddleawares/budgetPdfAvailability.js';
 import ServiceOrderController from './app/controllers/ServiceOrderController.js';
 
 const routes = new Router();
@@ -28,6 +29,8 @@ const userLoginRateLimit = createAuthRateLimit({ max: 5 })
 const clientLoginRateLimit = createAuthRateLimit({ max: 5 })
 const googleLoginRateLimit = createAuthRateLimit({ max: 10 })
 const refreshRateLimit = createAuthRateLimit({ max: 30 })
+
+routes.get('/health/live', (_request, response) => response.status(200).json({ status: 'live' }));
 
 routes.post('/session/user', userLoginRateLimit, SessionsController.store);
 routes.post('/session/client', clientLoginRateLimit, SessionClientController.store);
@@ -41,8 +44,8 @@ routes.get('/stock/qr/:token', QrStockController.publicResolve.bind(QrStockContr
 routes.get('/stock/qr/:token/withdrawal', QrStockController.resolve.bind(QrStockController))
 routes.get('/stock/material-code/:code/withdrawal', QrStockController.manualResolveByCode.bind(QrStockController))
 routes.post('/stock/withdrawals', QrStockController.withdraw.bind(QrStockController))
-routes.use('/client/budgets', createClientBudgetPdfRouter());
-routes.use('/budgets', createBudgetPdfRouter());
+routes.use('/client/budgets', budgetPdfAvailability, createClientBudgetPdfRouter());
+routes.use('/budgets', budgetPdfAvailability, createBudgetPdfRouter());
 routes.use('/sectors', createBudgetPermissionRouter());
 routes.use(authMiddlewares);
 routes.get('/check-auth', (request, response) => response.json({ authenticated: true, userId: request.userId, role: request.userRole, actorType: request.actorType }));
@@ -66,7 +69,7 @@ routes.delete('/users/:userId/pin', requireAdmin, PinCredentialController.revoke
 routes.post('/createUser', requireAdmin, UserController.store);
 routes.get('/user/all', requireAdmin, UserController.index);
 routes.put('/user/:id', requireUser, requireOwner({ roles: ['admin'], resourceType: 'user' }), UserController.update);
-routes.post('/budged', requireAdmin, upload.single('file'), BudgetController.store)
+routes.post('/budged', budgetPdfAvailability, requireAdmin, upload.single('file'), BudgetController.store)
 
 routes.post('/client', requireAdmin, ClientController.store);
 routes.get('/client/all', requireAdmin, ClientController.index);

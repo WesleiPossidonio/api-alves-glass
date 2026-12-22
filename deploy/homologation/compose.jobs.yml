@@ -1,0 +1,33 @@
+# Optional overlay only. Never use `up` with this file; invoke a single approved `run --rm` job.
+services:
+  minio-bootstrap:
+    image: ${HOMOLOGATION_BOOTSTRAP_IMAGE:?approved bootstrap image digest required}
+    profiles: [manual-bootstrap]
+    restart: "no"
+    command: [node, src/operations/bootstrap-minio.js]
+    environment:
+      HOMOLOGATION_BOOTSTRAP_APPROVED: ${HOMOLOGATION_BOOTSTRAP_APPROVED:-no}
+      HOMOLOGATION_PUBLIC_BUCKET: ${HOMOLOGATION_PUBLIC_BUCKET:?public bucket required}
+      HOMOLOGATION_PRIVATE_BUCKET: ${HOMOLOGATION_PRIVATE_BUCKET:?private bucket required}
+    secrets: [minio_root_user, minio_root_password, api_MINIO_ACCESS_KEY, api_MINIO_SECRET_KEY]
+    networks: [minio_net]
+    security_opt: [no-new-privileges:true]
+
+  migrations:
+    image: ${HOMOLOGATION_MIGRATIONS_IMAGE:?approved migration image digest required}
+    profiles: [manual-migration]
+    restart: "no"
+    command: [node, src/operations/migrate.js, status]
+    environment:
+      NODE_ENV: production
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: ${HOMOLOGATION_DB_NAME:?database name required}
+      DB_USERNAME: ${HOMOLOGATION_MIGRATIONS_DB_USER:?migration identity required}
+      HOMOLOGATION_MIGRATION_APPROVED: ${HOMOLOGATION_MIGRATION_APPROVED:-no}
+    secrets: [migrations_DB_PASSWORD]
+    networks: [pg_net]
+    security_opt: [no-new-privileges:true]
+
+secrets:
+  migrations_DB_PASSWORD: { file: '${HOMOLOGATION_SECRET_DIR:?private secret directory required}/migrations_DB_PASSWORD' }

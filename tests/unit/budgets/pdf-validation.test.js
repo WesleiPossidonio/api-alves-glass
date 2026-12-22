@@ -163,7 +163,10 @@ test('T006 empty/non-PDF/oversize fail before spawn; exact 10 MiB is eligible', 
   // Size eligibility is not a 100ms filesystem performance assertion on a
   // one-CPU container. Dedicated deadline tests below retain short deadlines.
   const context = await scenario(t, [{ exit: 2 }, { exit: 0 }], {
-    limits: { timeoutMs: 2000 },
+    // The eligibility contract is independent of filesystem throughput. Keep
+    // a generous synthetic deadline so a large in-memory fixture is not
+    // rejected by the aggregate wall-clock guard on slower CI workers.
+    limits: { timeoutMs: 10000 },
   });
   for (const [bytes, expected] of [
     [Buffer.alloc(0), 'invalidPdf'],
