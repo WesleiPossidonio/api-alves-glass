@@ -22,8 +22,12 @@ concurrency:
 
 jobs:
   publish:
-    # Fail closed: do not enable until integration/image-security gates and R are evidenced.
-    if: false
+    # Publication is restricted to commit 91ffeb3e25b16f6216764d418a5fed7179f3796b,
+    # tag v0.1.0, and a non-empty approval reference; the Environment must be configured.
+    if: >-
+      inputs.source_sha == '91ffeb3e25b16f6216764d418a5fed7179f3796b' &&
+      inputs.source_tag == 'v0.1.0' &&
+      inputs.approval_record != ''
     # GitHub environment approval must occur before publication when this job is
     # explicitly authorized. The environment itself still requires configuration
     # by the project owner; no reviewer identity is encoded here.
