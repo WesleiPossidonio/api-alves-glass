@@ -1,0 +1,45 @@
+# Fixture descartável local 007 — resultado sanitizado
+
+## Decisão T004 aplicada
+
+Para o primeiro GO, PDFs da Feature 005 e cleanup foram adiados. O bloqueio fail-closed em
+`src/app/meddleawares/budgetPdfAvailability.js` cobre as rotas `/budgets`, `/client/budgets`
+e `/budged` antes de autenticação, upload ou controller; o worker de testes não é iniciado
+pela imagem/Compose candidato. Consequência: os fluxos de PDF permanecem indisponíveis e
+nenhum objeto existente é declarado limpo. Não houve aceite humano externo nem homologação
+na Tideon nesta rodada.
+
+Fixture única `f0073a300531`, criada nesta rodada apenas no Docker local. A imagem MinIO usada na fixture iniciou como UID 10001, sem permissão para ler arquivos `0400` do UID 1000. O entrypoint foi corrigido para ler os arquivos como root e executar **o servidor** com `setpriv` e UID 10001. Bootstrap one-shot criou buckets separados sem política anônima, importou identidade app distinta e verificou acesso. A keyfile Mongo gerada para a fixture exigiu alfabeto base64 convencional; valores gerados somente fora do repositório.
+
+No PostgreSQL 17 descartável, o runner separado aplicou 29 migrations após bootstrap administrativo da extensão `pgcrypto`; `db:migrate:status` final: 29 `up`, zero `down`. API `ready` e nove containers `healthy`. Evento fictício válido por domínio: linhas `PUBLISHED` nas duas Outbox e um registro de dedupe em Mongo para cada domínio. Nenhuma porta publicada; rede interna. Montagens `0400` testadas para API, workers e runner; nenhuma credencial detectada nas amostras de inspect/logs. Recuperação supervisionada de ambos os consumers já aprovada no Gate I anterior, não repetida.
+
+**Não equivale a GO:** PG, Mongo e Rabbit precisaram de privilégios/credenciais de fixture compartilhados entre papéis; a segregação mínima e ausência de exposição em todas as superfícies ainda exigem ensaio próprio. Não houve captura de mensagem Rabbit `unacknowledged` no instante de SIGTERM; teste unitário determinístico cobre somente a ordem ACK/commit e ACK/confirm. T008–T010 não foram marcadas concluídas. Nenhum recurso ou decisão da Tideon foi utilizado.
+
+## Fechamento técnico local — fixture única `f007cc3c2d9cf`
+
+PG17 descartável com DDL separado e `pgcrypto` pré-provisionado: migrations executadas apenas nesta fixture. API e cada worker receberam credenciais fictícias próprias. PG: `has_table_privilege` positivo somente para as operações esperadas e negativo entre as duas Outbox; Mongo: leituras permitidas no domínio e escrita negada fora dele; Rabbit: `403 ACCESS_REFUSED` ao tentar acessar a fila do outro domínio. Os publishers não recebem URI Mongo; a API não recebe Rabbit, o consumer de OS não recebe PG. As ACLs Rabbit do domínio inventário precisam abranger `configure`, `write` e `read` de exchange/fila usados na declaração/bind da topologia; tentativas mais estreitas resultaram em `403`. Após corrigir **somente a política da fixture**, os nove serviços ficaram saudáveis. `api ready` passou; nove containers, nenhuma porta publicada, nenhuma credencial encontrada nas amostras de inspect/logs.
+
+Shutdown real: consumer de OS com a mesma classe e canal/ACK da aplicação, mas com `projection.apply` bloqueado por barreira **somente no processo descartável de teste**. Rabbit informou `messages_ready=0`, `messages_unacknowledged=1`, `consumers=1` antes de SIGTERM; após o sinal o processo permaneceu em drenagem e a mensagem continuou `unacknowledged=1`, sem ACK antecipado. Como a barreira era propositalmente irremovível no container, foi enviado SIGKILL para simular encerramento forçado; o consumer normal retomou, a fila terminou em `unacknowledged=0` e Mongo registrou exatamente um evento processado e um read model. **Limite:** a flag `redelivered` da entrega não foi capturada diretamente no callback; reentrega é inferida da mensagem inicialmente sem ACK, fechamento da conexão e processamento posterior, não de uma observação dessa flag. Não afirmar shutdown gracioso concluído: sem liberar a barreira, ele corretamente espera a entrega em curso. Recursos da fixture removidos após coleta.
+
+## Continuação local — integração parcial e advisories
+
+Na base `4ea42230927c15caec89256155f7ded8df6cd5b4` com alterações locais sem commit, `tests/integration/stock/minio-real.integration.test.js` passou **1/1, zero falhas/skips** em container MinIO novo `f007-minio-*`, criado com `--rm`, credenciais e buckets fictícios novos e endpoint obrigatório `127.0.0.1:59000`. Porta verificada livre antes; container e volume anônimo descartados ao sair. O laboratório histórico `feature003-minio-test` e seu volume foram preservados. Não cobre PG+MinIO, CQRS, OS recovery ou lifecycle 005. Os demais preflights exigem nomes, redes, banco ou portas fixos; não foram executados contra recursos existentes nem declarados aprovados.
+
+`yarn audit` na árvore lockada registrou `critical: 0`, `high: 108`, `moderate: 115` e `low: 5`. As dependências críticas observadas anteriormente na imagem (`proxy-addr@2.0.7`, `cross-spawn@7.0.6`) foram atualizadas via resoluções restritas para `2.0.8` e `7.1.1`. A imagem runtime local `sha256:f77e90d7770c73b337548e2aac79dbf640bc5359cc9eebde702668c648c6e8e5` (`linux/amd64`, **não** digest de registry) confirmou Node 22.23.5, qpdf 12.3.2, argon2, UID não root e ausência de CLI/migrations. High/moderate/low ainda exigem triagem contextual. Docker Scout exigiu login Docker e **não emitiu relatório**: advisories do sistema/base e da nova imagem ainda não estão avaliados.
+
+`homologation-release.yml` permanece `publish: if: false`; sem execução GitHub, digest GHCR, aprovação R ou GO. T014 tem gate local concluído, mas integrações 003–005 continuam dependentes de fixture/runner autorizado; T015 requer triagem da mesma imagem e gate de scan no pipeline; T016 requer T013–T015 e R. T016 não foi concluída.
+
+## Fechamento da missão final — 2026-12-18
+
+- **Origem recomendada de release:** documentada como tag versionada protegida `vMAJOR.MINOR.PATCH`, apontando exatamente para o commit aprovado. Nenhuma tag foi criada ou alterada: o checkout está sujo, não houve commit/push e não havia tag local existente.
+- **T013:** fechada documentalmente. A decisão humana registra o proprietário do projeto como aprovador sem armazenar identidade; configurações efetivas do ambiente GitHub, reviewers, branch/tag protegida, janela/canal, referência do recibo, permissões e teste PR/fork permanecem ações do proprietário.
+- **Feature 003:** fixture MinIO nova, com container, volume, credenciais, buckets e portas exclusivos gerados nesta rodada. Resultado TAP: `1 test, 1 pass, 0 fail, 0 skipped`; recursos removidos ao final. Esta prova cobre somente mídia MinIO, não PG/CQRS.
+- **Features 004 e 005:** não executadas contra recursos existentes. Os Compose encontrados apontam para nomes/volumes de laboratórios anteriores ou exigem autorização/preflight adicional; não foram reutilizados nem alterados. Não há base para declarar T014 completa.
+- **T015:** auditoria Yarn confirmou `critical: 0`, `high: 108`, `moderate: 115`, `low: 5`; os advisories correspondem a 16 módulos com achados high, 21 moderate e 4 low. A triagem contextual completa e o scan da imagem/base/OS não foram concluídos: Docker Scout não produziu relatório utilizável sem login e não havia `trivy`, `grype`, `syft` ou `osv-scanner` disponíveis. T015 permanece aberta.
+- **T016:** validação negativa concluída por inspeção: `publish` continua com `if: false`, o ambiente protegido está declarado, `packages: write` está restrito ao job de publicação e o workflow exige tag versionada sintaticamente válida. Não houve execução GitHub, login GHCR, push ou digest de registry. T016 permanece aberta.
+
+Conclusão: a Feature 007 **não está integralmente concluída**. O primeiro GO continua bloqueado por integrações 003–005 incompletas, triagem/scan de segurança insuficientes e configuração/autorização GitHub não verificadas.
+
+## Continuação local sem nova fixture (T001–T003, T005–T012)
+
+As matrizes de inspeção e seleção em `specs/007-devops-homologacao-tideon/phase-a-{static-inspection,t004-t007-decision-matrix}.md`, o build/smoke e as duas fixtures acima satisfazem os critérios locais originais T001–T003, T005–T012. A validação estática adicional do Compose renderizado com **variáveis fictícias** confirmou nove serviços, redes internas, jobs apenas em perfis manuais, secrets por papel e nenhuma porta/bind; o smoke do runtime local comprovou Node 22, qpdf 12.3.2, argon2, UID não root e ausência da CLI/migrations no runtime. O seletor de suítes sem infraestrutura registrou 401 testes gerais, 138 unitários 005, 19 contratos 005 e 28 operacionais: **586 aprovados, zero failed/skipped/cancelled/todo**. Esses resultados não são integração 003–005, não representam recibo GHCR nem revalidação de host; T004 depende de decisão humana.

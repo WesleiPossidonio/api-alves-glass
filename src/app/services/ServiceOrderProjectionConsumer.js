@@ -2,6 +2,7 @@ import { createCqrsConnections } from '../../config/cqrs.js';
 import ServiceOrderProjectionService, {
   SERVICE_ORDER_PROJECTION_COLLECTIONS,
 } from './ServiceOrderProjectionService.js';
+import { supervise, waitForStop, stopConsumerChannel } from '../../operations/lifecycle.js';
 
 import {
   SERVICE_ORDER_QUEUE,
@@ -19,12 +20,21 @@ export class ServiceOrderProjectionConsumer {
     this.connections = connections;
     this.projection =
       projection ?? new ServiceOrderProjectionService({ connections });
+    this.channel = null;
+    this.consumerTag = null;
+    this.inFlight = new Set();
   }
 
   async start() {
+    if (this.channel) throw new Error('service_order_consumer_already_started');
     const connection = await this.connections.getRabbitConnection();
     const channel = await connection.createConfirmChannel();
-    await ensureServiceOrderTopology(channel);
+    this.channel = channel;
+    const channelState = { closed: false };
+    this.channelState = channelState;
+    channel.once('close', () => { channelState.closed = true; });
+    try {
+      await ensureServiceOrderTopology(channel);
     await channel.assertExchange('service-orders.parking.v1', 'direct', {
       durable: true,
     });
@@ -58,12 +68,35 @@ export class ServiceOrderProjectionConsumer {
     await this.projection.ensureIndexes(
       await this.connections.getMongoDatabase(),
     );
-    await channel.consume(
+    const subscription = await channel.consume(
       SERVICE_ORDER_QUEUE,
-      (message) => this.handle(channel, message),
+      (message) => {
+        if (!message) return;
+        const operation = this.handle(channel, message);
+        this.inFlight.add(operation);
+        void operation.then(
+          () => this.inFlight.delete(operation),
+          () => { this.inFlight.delete(operation); console.error('ServiceOrder projection delivery failed'); },
+        );
+      },
       { noAck: false },
     );
-    return channel;
+    this.consumerTag = subscription.consumerTag;
+      return channel;
+    } catch (error) {
+      await channel.close().catch(() => {});
+      if (this.channel === channel) this.channel = null;
+      throw error;
+    }
+  }
+
+  async stop() {
+    const channel = this.channel;
+    const channelState = this.channelState;
+    const consumerTag = this.consumerTag;
+    this.channel = null;
+    this.consumerTag = null;
+    await stopConsumerChannel({ channel, consumerTag, channelState, inFlight: this.inFlight, connections: this.connections });
   }
 
   async handle(channel, message) {
@@ -195,10 +228,10 @@ if (
   import.meta.url === new URL(`file://${process.argv[1]}`).href
 ) {
   const consumer = new ServiceOrderProjectionConsumer();
-  consumer.start().catch((error) => {
-    console.error('ServiceOrder projection consumer stopped', error);
-    process.exitCode = 1;
-  });
+  supervise({ name: 'ServiceOrder projection', start: async signal => {
+    await consumer.start();
+    await waitForStop(signal, consumer.channel);
+  }, stop: () => consumer.stop() });
 }
 
 export { SERVICE_ORDER_PROJECTION_COLLECTIONS };

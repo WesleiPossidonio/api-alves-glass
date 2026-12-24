@@ -1,4 +1,5 @@
 import { INVENTORY_EXCHANGE, INVENTORY_QUEUE, INVENTORY_ROUTING_KEY } from './InventoryOutboxPublisher.js'
+import { supervise, waitForStop, stopConsumerChannel } from '../../operations/lifecycle.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const decimal = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/
@@ -26,6 +27,7 @@ export class InventoryProjectionConsumer {
     this.maxRetryCount = topology.maxRetryCount ?? 8
     this.stopping = false
     this.consumerTag = null
+    this.inFlight = new Set()
   }
 
   async apply(event, { session, recovery = false } = {}) {
@@ -142,10 +144,15 @@ export class InventoryProjectionConsumer {
 
   async start() {
     this.stopping = false
+    if (this.channel) throw new Error('inventory_consumer_already_started')
     const connection = await this.connections.getRabbitConnection()
     const channel = await connection.createConfirmChannel()
     this.channel = channel
-    const deadExchange = `${this.exchange}.dead`
+    const channelState = { closed: false }
+    this.channelState = channelState
+    channel.once('close', () => { channelState.closed = true })
+    try {
+      const deadExchange = `${this.exchange}.dead`
     const deadQueue = `${this.queue}.dead`
     await channel.assertExchange(this.exchange, 'topic', { durable: true })
     await channel.assertQueue(this.queue, { durable: true, arguments: {
@@ -166,8 +173,9 @@ export class InventoryProjectionConsumer {
     } })
     await channel.bindQueue(retryQueue, deadExchange, 'retry')
     await channel.prefetch(1)
-    const result = await channel.consume(this.queue, async message => {
-      if (!message || this.stopping) return
+    const result = await channel.consume(this.queue, message => {
+      if (!message) return
+      const operation = (async () => {
       const retryCount = Number(message.properties.headers?.['x-retry-count'] ?? 0)
       try {
         const event = validateInventoryEnvelope(JSON.parse(message.content.toString('utf8')))
@@ -192,17 +200,30 @@ export class InventoryProjectionConsumer {
           }
         }
       }
+      })()
+      this.inFlight.add(operation)
+      void operation.then(
+        () => this.inFlight.delete(operation),
+        () => { this.inFlight.delete(operation); this.logger.error?.('Inventory projection delivery failed') },
+      )
     }, { noAck: false })
     this.consumerTag = result.consumerTag
-    return this
+      return this
+    } catch (error) {
+      await channel.close().catch(() => {})
+      if (this.channel === channel) this.channel = null
+      throw error
+    }
   }
 
   async stop() {
     this.stopping = true
-    if (this.channel && this.consumerTag) await this.channel.cancel(this.consumerTag).catch(() => {})
-    await this.channel?.close().catch(() => {})
+    const channel = this.channel
+    const channelState = this.channelState
+    const consumerTag = this.consumerTag
     this.channel = null
-    await this.connections?.close?.()
+    this.consumerTag = null
+    await stopConsumerChannel({ channel, consumerTag, channelState, inFlight: this.inFlight, connections: this.connections })
   }
 }
 
@@ -214,8 +235,11 @@ if (process.argv[1] && process.argv[1].endsWith('InventoryProjectionConsumer.js'
     const events = await InventoryEventRepository.findEventsForRebuild(materialId, (BigInt(fromVersion) - 1n).toString(), throughVersion)
     return events.map(InventoryOutboxService.createInventoryEventEnvelope).map(envelope => envelope.payload)
   } })
-  const stop = async () => { await consumer.stop(); await cqrsConnections.close(); process.exit(0) }
-  process.once('SIGINT', stop)
-  process.once('SIGTERM', stop)
-  consumer.start().catch(error => { console.error('Inventory projection consumer terminated', error); process.exitCode = 1 })
+  const { default: Database } = await import('../../database/index.js')
+  supervise({ name: 'Inventory projection', start: async signal => {
+    await consumer.start()
+    await waitForStop(signal, consumer.channel)
+  }, stop: async () => {
+    try { await consumer.stop() } finally { await Database.connection.close() }
+  } })
 }

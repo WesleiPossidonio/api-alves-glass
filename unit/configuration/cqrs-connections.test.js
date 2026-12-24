@@ -2,6 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCqrsConnections, readCqrsConfig } from '../../src/config/cqrs.js'
 
+test('publisher Rabbit-only config never requires or grants a Mongo connection', async () => {
+  const config = readCqrsConfig({ RABBITMQ_URL: 'amqp://fixture:5672' }, { rabbitOnly: true })
+  assert.equal(config.mongodbUri, undefined)
+  const connections = createCqrsConnections({ config, rabbitOnly: true })
+  await assert.rejects(connections.getMongoClient(), /mongo_not_authorized_for_publisher/)
+})
+
 const validEnv = {
   MONGODB_URI: 'mongodb://user:secret@localhost:27027/db?authSource=admin',
   MONGODB_DATABASE: 'cqrs_test',

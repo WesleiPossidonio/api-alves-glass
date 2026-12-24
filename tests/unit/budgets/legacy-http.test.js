@@ -24,7 +24,7 @@ test('T060 legacy POST composition remains authenticated, admin-only and multipa
   assert.match(routes, /routes\.use\(authMiddlewares\);/);
   assert.match(
     routes,
-    /routes\.post\('\/budged', requireAdmin, upload\.single\('file'\), BudgetController\.store\)/,
+    /routes\.post\('\/budged', budgetPdfAvailability, requireAdmin, upload\.single\('file'\), BudgetController\.store\)/,
   );
   assert.equal((routes.match(/routes\.post\('\/budged'/g) ?? []).length, 1);
   assert.ok(
