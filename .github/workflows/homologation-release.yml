@@ -70,8 +70,8 @@ jobs:
           done
           docker run --rm --network none --entrypoint node "alvesglass-runtime:$GITHUB_SHA" -e "require('argon2')"
           docker run --rm --network none --entrypoint qpdf "alvesglass-runtime:$GITHUB_SHA" --version
-      # Registry promotion is disabled until protected source, integration/image-security
-      # gates, package access and human release policy have been reviewed (T013–T016).
+      # Registry promotion is restricted by the protected source, exact tag/commit,
+      # non-empty approval reference, and configured release Environment.
       - name: Configure Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Login GHCR (only after release gate)
@@ -93,10 +93,10 @@ jobs:
           target: runtime
           push: true
           platforms: linux/amd64
-          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-runtime:sha-${{ github.sha }}
+          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-runtime:sha-${{ inputs.source_sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ inputs.source_sha }}
       - name: Publish migrations image
         id: migrations-image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -106,10 +106,10 @@ jobs:
           target: migrations
           push: true
           platforms: linux/amd64
-          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-migrations:sha-${{ github.sha }}
+          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-migrations:sha-${{ inputs.source_sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ inputs.source_sha }}
       - name: Publish MinIO bootstrap image
         id: bootstrap-image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -119,10 +119,10 @@ jobs:
           target: minio-bootstrap
           push: true
           platforms: linux/amd64
-          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-bootstrap:sha-${{ github.sha }}
+          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-bootstrap:sha-${{ inputs.source_sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ inputs.source_sha }}
 
   approve:
     needs: publish
@@ -145,7 +145,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$RUNTIME" && test -n "$MIGRATIONS" && test -n "$BOOTSTRAP"
-          printf 'APPROVED HANDOFF commit=%s runtime=%s migrations=%s bootstrap=%s reference=%s\n' "$GITHUB_SHA" "$RUNTIME" "$MIGRATIONS" "$BOOTSTRAP" "$APPROVAL" >> "$GITHUB_STEP_SUMMARY"
+          printf 'APPROVED HANDOFF commit=%s runtime=%s migrations=%s bootstrap=%s reference=%s\n' "$SOURCE_COMMIT" "$RUNTIME" "$MIGRATIONS" "$BOOTSTRAP" "$APPROVAL" >> "$GITHUB_STEP_SUMMARY"
           node -e 'const fs = require("node:fs"); const [out, sourceCommit, runtime, migrations, bootstrap] = process.argv.slice(1); fs.writeFileSync(out, JSON.stringify({ application: "alves-glass", target: "/opt/tideon/apps/alves-glass", project: "alvesglass-homologation", platform: "linux/amd64", sourceCommit, images: { runtime, migrations, bootstrap }, compose: { base: "deploy/homologation/compose.yml", jobs: "deploy/homologation/compose.jobs.yml" } }))' "$RUNNER_TEMP/promotion-input.json" "$SOURCE_COMMIT" "$RUNTIME" "$MIGRATIONS" "$BOOTSTRAP"
           node deploy/homologation/promotion-manifest.mjs "$RUNNER_TEMP/promotion-input.json" "$RUNNER_TEMP/alvesglass-promotion-manifest.json"
           cat "$RUNNER_TEMP/alvesglass-promotion-manifest.json" >> "$GITHUB_STEP_SUMMARY"
