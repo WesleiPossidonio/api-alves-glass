@@ -64,12 +64,21 @@ jobs:
       - name: Unit and contract gates (integration still requires an authorized fixture)
         run: node src/operations/test-gate.js unit budgets-unit budgets-contract operations
       - name: Build and inspect exact candidate images
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           for target in runtime migrations minio-bootstrap; do
-            docker build --target "$target" -f docker/Dockerfile.homologation -t "alvesglass-$target:$GITHUB_SHA" .
+            docker build \
+              --platform linux/amd64 \
+              --target "$target" \
+              -f docker/Dockerfile.homologation \
+              -t "alvesglass-$target:$SOURCE_SHA" \
+              --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+              --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+              .
           done
-          docker run --rm --network none --entrypoint node "alvesglass-runtime:$GITHUB_SHA" -e "require('argon2')"
-          docker run --rm --network none --entrypoint qpdf "alvesglass-runtime:$GITHUB_SHA" --version
+          docker run --rm --network none --entrypoint node "alvesglass-runtime:$SOURCE_SHA" -e "require('argon2')"
+          docker run --rm --network none --entrypoint qpdf "alvesglass-runtime:$SOURCE_SHA" --version
       # Registry promotion is restricted by the protected source, exact tag/commit,
       # non-empty approval reference, and configured release Environment.
       - name: Configure Docker Buildx
@@ -86,43 +95,40 @@ jobs:
         run: echo "Publishing repository ${REPOSITORY,,} by immutable digest"
       - name: Publish runtime image
         id: runtime-image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: docker/Dockerfile.homologation
-          target: runtime
-          push: true
-          platforms: linux/amd64
-          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-runtime:sha-${{ inputs.source_sha }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ inputs.source_sha }}
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          TARGET_IMAGE: ghcr.io/wesleipossidonio/alvesglass-homologation-runtime:sha-${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          docker tag "alvesglass-runtime:$SOURCE_SHA" "$TARGET_IMAGE"
+          docker push "$TARGET_IMAGE" 2>&1 | tee "$RUNNER_TEMP/runtime-push.log"
+          digest="$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$RUNNER_TEMP/runtime-push.log" | tail -n 1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Publish migrations image
         id: migrations-image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: docker/Dockerfile.homologation
-          target: migrations
-          push: true
-          platforms: linux/amd64
-          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-migrations:sha-${{ inputs.source_sha }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ inputs.source_sha }}
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          TARGET_IMAGE: ghcr.io/wesleipossidonio/alvesglass-homologation-migrations:sha-${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          docker tag "alvesglass-migrations:$SOURCE_SHA" "$TARGET_IMAGE"
+          docker push "$TARGET_IMAGE" 2>&1 | tee "$RUNNER_TEMP/migrations-push.log"
+          digest="$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$RUNNER_TEMP/migrations-push.log" | tail -n 1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Publish MinIO bootstrap image
         id: bootstrap-image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: docker/Dockerfile.homologation
-          target: minio-bootstrap
-          push: true
-          platforms: linux/amd64
-          tags: ghcr.io/wesleipossidonio/alvesglass-homologation-bootstrap:sha-${{ inputs.source_sha }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ inputs.source_sha }}
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          TARGET_IMAGE: ghcr.io/wesleipossidonio/alvesglass-homologation-bootstrap:sha-${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          docker tag "alvesglass-minio-bootstrap:$SOURCE_SHA" "$TARGET_IMAGE"
+          docker push "$TARGET_IMAGE" 2>&1 | tee "$RUNNER_TEMP/bootstrap-push.log"
+          digest="$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$RUNNER_TEMP/bootstrap-push.log" | tail -n 1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
   approve:
     needs: publish
